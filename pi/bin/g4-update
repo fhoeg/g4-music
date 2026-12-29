@@ -1,0 +1,483 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Felix
+"""g4-update: safely update yt-dlp and ytmusicapi in a side-by-side venv.
+
+Run on the Pi with sudo:
+
+    sudo /opt/g4music/bin/g4-update
+    sudo /opt/g4music/bin/g4-update yt-dlp==2026.12.20
+    sudo /opt/g4music/bin/g4-update ytmusicapi==1.13.0
+    sudo /opt/g4music/bin/g4-update --rollback
+
+Flow:
+1. Builds a fresh virtualenv under /opt/g4music/venvs/<timestamp> using
+   ready-made wheels only (--only-binary=:all:).
+2. Stops g4-server and measures the current environment's capabilities on a
+   cached track or a freely licensed test video (Big Buck Bunny).
+3. Switches /opt/g4music/venv atomically to the new environment and runs the
+   same test.  The new version must work (playable audio, plus login check if
+   signed in) and do at least as well as the previous version.
+4. If the new version fails or regresses (or g4-server fails to start),
+   switches /opt/g4music/venv back to the previous environment, removes the
+   failed venv, restarts g4-server, and reports the failure.
+5. Keeps the current and previous environments; removes older ones.
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+_LIB = os.path.normpath(os.path.join(HERE, "..", "lib"))
+if _LIB not in sys.path:
+    sys.path.insert(0, _LIB)
+
+import config as config_mod  # noqa: E402
+import ids  # noqa: E402
+import layout  # noqa: E402
+
+# Freely licensed fallback video (Big Buck Bunny, Blender Foundation, CC BY 3.0)
+DEFAULT_TEST_VIDEO_ID = "aqz-KE-bpKQ"
+
+_SPEC_RE = re.compile(r"\A(yt-dlp|ytmusicapi)==([A-Za-z0-9._+-]{1,64})\Z")
+_PLAYLIST_COUNT_RE = re.compile(r"library playlists[^:]*:\s*([0-9]+)")
+_PRE_RE = re.compile(r"(?:\.dev|a\d|b\d|rc\d)", re.I)
+
+
+class UpdateError(Exception):
+    """Raised when an update or rollback cannot proceed or fails."""
+
+
+def parse_specs(args):
+    """Parse package arguments into {'yt-dlp': ver_or_None, 'ytmusicapi': ver_or_None}.
+
+    Empty args -> latest stable for both.
+    """
+    if not args:
+        return {"yt-dlp": None, "ytmusicapi": None}, False
+    specs = {}
+    for arg in args:
+        m = _SPEC_RE.match(arg)
+        if not m:
+            raise UpdateError(
+                "invalid package spec %r (use yt-dlp==<ver> or "
+                "ytmusicapi==<ver>)" % arg)
+        pkg, ver = m.group(1), m.group(2)
+        if pkg in specs:
+            raise UpdateError("duplicate package spec for %s" % pkg)
+        specs[pkg] = ver
+    return specs, True
+
+
+def migrate_legacy_venv(venv_link, venvs_dir):
+    """If venv_link is a real directory, move it under venvs_dir and symlink."""
+    os.makedirs(venvs_dir, mode=0o755, exist_ok=True)
+    if os.path.islink(venv_link):
+        return os.path.realpath(venv_link)
+    if os.path.isdir(venv_link):
+        initial = os.path.join(venvs_dir, "initial")
+        if os.path.exists(initial):
+            initial = os.path.join(venvs_dir, "initial-%d" % int(time.time()))
+        os.rename(venv_link, initial)
+        os.symlink(initial, venv_link)
+        return initial
+    return None
+
+
+def switch_venv_link(venv_link, target_dir):
+    """Atomically switch venv_link symlink to target_dir."""
+    tmp = "%s.new.%d" % (venv_link, os.getpid())
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    os.symlink(target_dir, tmp)
+    os.replace(tmp, venv_link)
+
+
+def read_previous(venvs_dir):
+    marker = os.path.join(venvs_dir, ".previous")
+    try:
+        with open(marker, "r", encoding="utf-8") as f:
+            path = f.read().strip()
+        return path if path and os.path.isdir(path) else None
+    except OSError:
+        return None
+
+
+def write_previous(venvs_dir, target_dir):
+    marker = os.path.join(venvs_dir, ".previous")
+    tmp = marker + ".tmp.%d" % os.getpid()
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write((target_dir or "") + "\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, marker)
+
+
+def detect_venv_versions(venv_dir):
+    """Return {'yt-dlp': ver, 'ytmusicapi': ver} for a venv, or None values."""
+    py = os.path.join(venv_dir, "bin", "python3")
+    if not os.path.exists(py):
+        return {"yt-dlp": None, "ytmusicapi": None}
+    code = (
+        "import importlib.metadata, json\n"
+        "out = {}\n"
+        "for p in ('yt-dlp', 'ytmusicapi'):\n"
+        "  try: out[p] = importlib.metadata.version(p)\n"
+        "  except Exception: out[p] = None\n"
+        "print(json.dumps(out))\n"
+    )
+    proc = subprocess.run([py, "-c", code], stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, text=True)
+    if proc.returncode == 0:
+        try:
+            return json.loads(proc.stdout)
+        except ValueError:
+            pass
+    return {"yt-dlp": None, "ytmusicapi": None}
+
+
+def build_pip_packages(specs, explicit_mode, current_versions):
+    """Build pip requirement strings and whether --pre is needed."""
+    pkgs = []
+    use_pre = False
+    for pkg, extra in (("yt-dlp", "[default,deno]"), ("ytmusicapi", "")):
+        if pkg in specs:
+            ver = specs[pkg]
+        elif explicit_mode:
+            # Keep the other package pinned to its currently installed version.
+            ver = (current_versions or {}).get(pkg)
+        else:
+            ver = None
+        if ver:
+            pkgs.append("%s%s==%s" % (pkg, extra, ver))
+            if _PRE_RE.search(ver):
+                use_pre = True
+        else:
+            pkgs.append("%s%s" % (pkg, extra))
+    return pkgs, use_pre
+
+
+def default_build_venv(new_dir, pkgs, use_pre):
+    """Create new_dir venv and install ready-made wheels only."""
+    proc = subprocess.run(["python3", "-m", "venv", new_dir])
+    if proc.returncode != 0:
+        raise UpdateError("python3 -m venv failed")
+    pip_bin = os.path.join(new_dir, "bin", "pip")
+    cmd = [pip_bin, "install", "--only-binary=:all:"]
+    if use_pre:
+        cmd.append("--pre")
+    cmd.extend(pkgs)
+    proc = subprocess.run(cmd)
+    if proc.returncode != 0:
+        raise UpdateError("pip install failed (wheels only)")
+    proc = subprocess.run([pip_bin, "check"])
+    if proc.returncode != 0:
+        raise UpdateError("pip check reported broken dependencies")
+    py_bin = os.path.join(new_dir, "bin", "python3")
+    subprocess.run([py_bin, "-m", "compileall", "-q",
+                    os.path.join(new_dir, "lib")],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def default_service_ctl(action):
+    if action == "stop":
+        subprocess.run(["systemctl", "stop", "g4-server.service"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=30)
+    elif action == "start":
+        proc = subprocess.run(["systemctl", "start", "g4-server.service"],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, timeout=30)
+        if proc.returncode != 0:
+            raise UpdateError("systemctl start g4-server.service failed (exit %d)"
+                              % proc.returncode)
+        # Brief settle check so an immediate crash on startup is caught.
+        time.sleep(2.0)
+        chk = subprocess.run(["systemctl", "is-active", "--quiet",
+                              "g4-server.service"], timeout=10)
+        if chk.returncode != 0:
+            raise UpdateError("g4-server.service did not stay active after start")
+
+
+def pick_test_video_id(media_dir=None, prefer_141=True):
+    """Pick a track ID from the user's cache, or fall back to Big Buck Bunny."""
+    mdir = layout.MEDIA_DIR if media_dir is None else media_dir
+    if mdir and os.path.isdir(mdir):
+        candidates = []
+        for name in sorted(os.listdir(mdir)):
+            if not name.endswith(".m4a"):
+                continue
+            vid = name[:-4]
+            if not ids.is_video_id(vid):
+                continue
+            itag = None
+            meta_path = os.path.join(mdir, vid + ".json")
+            if os.path.isfile(meta_path):
+                try:
+                    with open(meta_path, "r", encoding="utf-8") as f:
+                        meta = json.load(f)
+                    itag = meta.get("itag")
+                except (OSError, ValueError):
+                    pass
+            candidates.append((vid, itag))
+        if prefer_141:
+            for vid, itag in candidates:
+                if itag == "141":
+                    return vid
+        if candidates:
+            return candidates[0][0]
+    return DEFAULT_TEST_VIDEO_ID
+
+
+def parse_diagnose_output(returncode, stdout):
+    """Extract whether itag 141 and/or itag 140 are offered from --diagnose output."""
+    if returncode != 0:
+        return {"has_141": False, "has_140": False}
+    text = stdout or ""
+    return {
+        "has_141": "itag 141 offered: yes" in text,
+        "has_140": "itag 140 offered: yes" in text,
+    }
+
+
+def parse_probe_output(returncode, stdout):
+    """Extract whether g4-probe succeeded and how many playlists were found."""
+    if returncode != 0:
+        return {"probe_ok": False, "playlists": 0}
+    m = _PLAYLIST_COUNT_RE.search(stdout or "")
+    count = int(m.group(1)) if m else 0
+    return {"probe_ok": True, "playlists": count}
+
+
+def compare_capabilities(old_cap, new_cap):
+    """Return (ok, detail).  New must work and do at least as well as old."""
+    has_login = bool(new_cap.get("has_login", old_cap.get("has_login", False)))
+
+    # Baseline: new version must offer playable audio (140 or 141).
+    new_audio = bool(new_cap.get("has_141") or new_cap.get("has_140"))
+    if not new_audio:
+        return False, "new version did not offer playable audio (itag 140 or 141)"
+
+    # No regression in audio quality.
+    if old_cap.get("has_141") and not new_cap.get("has_141"):
+        return False, "new version lost 256 kbps audio (itag 141) offered by previous version"
+
+    if has_login:
+        if not new_cap.get("probe_ok"):
+            return False, "new version failed YouTube Music login check (g4-probe)"
+        old_pls = int(old_cap.get("playlists") or 0)
+        new_pls = int(new_cap.get("playlists") or 0)
+        if old_pls > 0 and new_pls <= 0:
+            return False, "new version lost library playlists (%d -> %d)" % (old_pls, new_pls)
+
+    bits = []
+    if new_cap.get("has_141"):
+        bits.append("itag 141")
+    elif new_cap.get("has_140"):
+        bits.append("itag 140")
+    if has_login:
+        bits.append("playlists=%d" % int(new_cap.get("playlists") or 0))
+    else:
+        bits.append("signed-out")
+    return True, ", ".join(bits)
+
+
+def default_probe_capabilities(cfg, video_id, cookie_file=None,
+                               diagnose_timeout=300, probe_timeout=120):
+    """Measure the currently linked venv's capabilities without publishing anything."""
+    cfile = layout.COOKIE_FILE if cookie_file is None else cookie_file
+    has_login = (not getattr(cfg, "signed_out", False)) and os.path.isfile(cfile)
+
+    diag_cmd = [
+        "runuser", "-u", layout.SERVICE_USER, "--",
+        layout.FETCH_BIN, "--diagnose",
+    ]
+    if not has_login:
+        diag_cmd.append("--allow-signed-out")
+    diag_cmd.extend(["--", video_id])
+
+    try:
+        diag = subprocess.run(
+            diag_cmd,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            timeout=diagnose_timeout,
+        )
+        diag_info = parse_diagnose_output(diag.returncode, diag.stdout)
+    except subprocess.TimeoutExpired:
+        diag_info = {"has_141": False, "has_140": False}
+
+    probe_info = {"probe_ok": False, "playlists": 0}
+    if has_login:
+        probe_cmd = ["runuser", "-u", layout.SERVICE_USER, "--", layout.PROBE_BIN]
+        if cfg.brand_account:
+            probe_cmd.append(cfg.brand_account)
+        try:
+            probe = subprocess.run(
+                probe_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, timeout=probe_timeout,
+            )
+            probe_info = parse_probe_output(probe.returncode, probe.stdout)
+        except subprocess.TimeoutExpired:
+            probe_info = {"probe_ok": False, "playlists": 0}
+
+    return {
+        "has_141": diag_info["has_141"],
+        "has_140": diag_info["has_140"],
+        "probe_ok": probe_info["probe_ok"],
+        "playlists": probe_info["playlists"],
+        "has_login": has_login,
+        "video_id": video_id,
+    }
+
+
+def prune_old_venvs(venvs_dir, keep_paths):
+    """Keep only current and previous venv directories under venvs_dir."""
+    keep_real = {os.path.realpath(p) for p in keep_paths if p}
+    if not os.path.isdir(venvs_dir):
+        return
+    for name in os.listdir(venvs_dir):
+        if name.startswith("."):
+            continue
+        full = os.path.join(venvs_dir, name)
+        if os.path.isdir(full) and os.path.realpath(full) not in keep_real:
+            shutil.rmtree(full, ignore_errors=True)
+
+
+def run_update(args, base_dir, config_path, build_venv_fn=None,
+               service_ctl_fn=None, probe_fn=None, version_fn=None,
+               media_dir=None, cookie_file=None, timestamp=None):
+    """Build a new venv, compare against the old one, auto-rollback on regression."""
+    specs, explicit = parse_specs(args)
+    build_venv_fn = build_venv_fn or default_build_venv
+    service_ctl_fn = service_ctl_fn or default_service_ctl
+    probe_fn = probe_fn or (
+        lambda cfg, vid: default_probe_capabilities(
+            cfg, vid, cookie_file=cookie_file)
+    )
+    version_fn = version_fn or detect_venv_versions
+
+    cfg = config_mod.load_config(config_path)
+    venv_link = os.path.join(base_dir, "venv")
+    venvs_dir = os.path.join(base_dir, "venvs")
+    old_venv = migrate_legacy_venv(venv_link, venvs_dir)
+    if not old_venv or not os.path.isdir(old_venv):
+        raise UpdateError("no existing virtualenv found at %s" % venv_link)
+
+    cur_versions = version_fn(old_venv)
+    pkgs, use_pre = build_pip_packages(specs, explicit, cur_versions)
+
+    stamp = timestamp or time.strftime("%Y%m%d-%H%M%S")
+    new_dir = os.path.join(venvs_dir, stamp)
+    if os.path.exists(new_dir):
+        new_dir = "%s-%d" % (new_dir, os.getpid())
+
+    try:
+        build_venv_fn(new_dir, pkgs, use_pre)
+    except BaseException:
+        shutil.rmtree(new_dir, ignore_errors=True)
+        raise
+
+    cfile = layout.COOKIE_FILE if cookie_file is None else cookie_file
+    has_login = (not cfg.signed_out) and os.path.isfile(cfile)
+    test_vid = pick_test_video_id(media_dir=media_dir, prefer_141=has_login)
+
+    def _revert():
+        switch_venv_link(venv_link, old_venv)
+        shutil.rmtree(new_dir, ignore_errors=True)
+        try:
+            service_ctl_fn("start")
+        except Exception:
+            pass
+
+    service_ctl_fn("stop")
+    try:
+        # Measure baseline on the old venv BEFORE switching.
+        old_cap = probe_fn(cfg, test_vid)
+        switch_venv_link(venv_link, new_dir)
+        new_cap = probe_fn(cfg, test_vid)
+        ok, detail = compare_capabilities(old_cap, new_cap)
+        if not ok:
+            raise UpdateError("self-test failed (%s)" % detail)
+        # Verify g4-server actually starts cleanly on the new venv before
+        # committing the update.
+        service_ctl_fn("start")
+    except BaseException as exc:
+        _revert()
+        if isinstance(exc, UpdateError):
+            raise UpdateError(
+                "%s; automatically rolled back to %s"
+                % (exc, os.path.basename(old_venv)))
+        if isinstance(exc, KeyboardInterrupt):
+            raise UpdateError(
+                "interrupted during update; automatically rolled back to %s"
+                % os.path.basename(old_venv))
+        raise UpdateError(
+            "unexpected error (%s); automatically rolled back to %s"
+            % (exc.__class__.__name__, os.path.basename(old_venv)))
+
+    write_previous(venvs_dir, old_venv)
+    prune_old_venvs(venvs_dir, (new_dir, old_venv))
+    return new_dir, version_fn(new_dir)
+
+
+def run_rollback(base_dir, service_ctl_fn=None, version_fn=None):
+    """Switch /opt/g4music/venv back to the stored previous environment."""
+    service_ctl_fn = service_ctl_fn or default_service_ctl
+    version_fn = version_fn or detect_venv_versions
+
+    venv_link = os.path.join(base_dir, "venv")
+    venvs_dir = os.path.join(base_dir, "venvs")
+    cur_venv = migrate_legacy_venv(venv_link, venvs_dir)
+    prev_venv = read_previous(venvs_dir)
+    if not prev_venv:
+        raise UpdateError("no previous virtualenv available for rollback")
+    if cur_venv and os.path.realpath(prev_venv) == os.path.realpath(cur_venv):
+        raise UpdateError("previous virtualenv is already active")
+
+    service_ctl_fn("stop")
+    switch_venv_link(venv_link, prev_venv)
+    if cur_venv:
+        write_previous(venvs_dir, cur_venv)
+    service_ctl_fn("start")
+    return prev_venv, version_fn(prev_venv)
+
+
+def main(argv):
+    if os.geteuid() != 0:
+        print("g4-update: run with sudo: sudo /opt/g4music/bin/g4-update "
+              "[yt-dlp==<ver>] [ytmusicapi==<ver>] | --rollback",
+              file=sys.stderr)
+        return 1
+
+    args = argv[1:]
+    if args == ["--rollback"]:
+        try:
+            target, versions = run_rollback(layout.BASE_DIR)
+        except UpdateError as exc:
+            print("g4-update: ERROR: %s" % exc, file=sys.stderr)
+            return 1
+        print("g4-update: rolled back to %s (yt-dlp=%s, ytmusicapi=%s)"
+              % (os.path.basename(target),
+                 versions.get("yt-dlp"), versions.get("ytmusicapi")))
+        return 0
+
+    try:
+        target, versions = run_update(args, layout.BASE_DIR, layout.CONFIG_FILE)
+    except UpdateError as exc:
+        print("g4-update: ERROR: %s" % exc, file=sys.stderr)
+        return 1
+
+    print("g4-update: updated to %s (yt-dlp=%s, ytmusicapi=%s)"
+          % (os.path.basename(target),
+             versions.get("yt-dlp"), versions.get("ytmusicapi")))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

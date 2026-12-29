@@ -1,0 +1,223 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Felix
+"""g4-probe: read-only YouTube Music / YouTube login probe.
+
+Run on the Pi (switches into the virtualenv when ytmusicapi is needed):
+
+    sudo -u g4music /opt/g4music/bin/g4-probe
+    sudo -u g4music /opt/g4music/bin/g4-probe <BRAND_ACCOUNT_ID>
+    sudo -u g4music /opt/g4music/bin/g4-probe --video
+
+--video prints ONLY the number of entries in Watch Later and in subscriptions,
+using the existing cookie copy under the fetch lock so the login file cannot
+be damaged.  Never prints cookies, headers, titles, or raw exception texts.
+"""
+
+import fcntl
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+_LIB = os.path.normpath(os.path.join(HERE, "..", "lib"))
+if _LIB not in sys.path:
+    sys.path.insert(0, _LIB)
+
+import cookies as cookies_mod  # noqa: E402
+import execenv  # noqa: E402
+import fetchcmd  # noqa: E402
+import layout  # noqa: E402
+
+WATCH_LATER_URL = "https://www.youtube.com/playlist?list=WL"
+SUBSCRIPTIONS_URL = "https://www.youtube.com/feed/subscriptions"
+SUBSCRIPTIONS_LIMIT = 100
+
+
+def fail(msg):
+    print("g4-probe: %s" % msg, file=sys.stderr)
+    sys.exit(1)
+
+
+class _FetchLock(object):
+    """Acquire work/fetch.lock so cookie copies never race with g4-fetch."""
+
+    def __init__(self, path, wait_seconds=300.0):
+        self.path = path
+        self.wait_seconds = max(0.0, float(wait_seconds))
+        self.fd = None
+
+    def __enter__(self):
+        self.fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+        deadline = time.monotonic() + self.wait_seconds
+        while True:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except OSError:
+                if self.wait_seconds <= 0.0 or time.monotonic() >= deadline:
+                    os.close(self.fd)
+                    self.fd = None
+                    raise RuntimeError(
+                        "another fetch holds the lock; try again later")
+                time.sleep(min(0.1, max(0.01, deadline - time.monotonic())))
+
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+            os.close(self.fd)
+            self.fd = None
+        return False
+
+
+def _run_ytdlp(cmd, timeout=120):
+    env = dict(os.environ)
+    venv_bin = os.path.dirname(layout.YTDLP_BIN)
+    env["PATH"] = venv_bin + os.pathsep + env.get("PATH", "")
+    proc = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        timeout=timeout,
+    )
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def count_playlist_entries(raw_json_text):
+    """Return integer entry count from yt-dlp --flat-playlist --dump-single-json."""
+    try:
+        data = json.loads(raw_json_text or "")
+    except ValueError:
+        raise RuntimeError("yt-dlp did not return readable JSON")
+    if not isinstance(data, dict):
+        raise RuntimeError("unexpected yt-dlp JSON structure")
+    entries = data.get("entries")
+    if isinstance(entries, list):
+        return len(entries)
+    count = data.get("playlist_count")
+    if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+        return count
+    raise RuntimeError("no entries list in yt-dlp output")
+
+
+def probe_video_counts(runner=None, wait_seconds=300.0):
+    """Return (watch_later_count, subscriptions_count) under fetch.lock using cookie copy."""
+    if not os.path.isfile(layout.COOKIE_FILE):
+        raise RuntimeError(
+            "no cookie file at %s; run g4-install-cookies first"
+            % layout.COOKIE_FILE
+        )
+    os.makedirs(layout.WORK_DIR, exist_ok=True)
+    run_fn = runner or _run_ytdlp
+    lock_path = os.path.join(layout.WORK_DIR, "fetch.lock")
+
+    with _FetchLock(lock_path, wait_seconds=wait_seconds):
+        cookies_mod.cleanup_stale_copies(layout.WORK_DIR, force=True)
+        copy_name = "cookies.probe.%d.txt" % os.getpid()
+        copy_path, orig_fp = cookies_mod.prepare_cookie_copy(
+            layout.COOKIE_FILE, layout.WORK_DIR, name=copy_name)
+        try:
+            wl_cmd = fetchcmd.yt_dlp_playlist_probe_cmd(
+                WATCH_LATER_URL, cookie_file=copy_path)
+            rc1, out1, err1 = run_fn(wl_cmd)
+            if rc1 != 0:
+                code, _ = fetchcmd.classify_ytdlp_error(err1)
+                raise RuntimeError("Watch Later probe failed (%s)" % code)
+            wl_count = count_playlist_entries(out1)
+
+            sub_cmd = fetchcmd.yt_dlp_playlist_probe_cmd(
+                SUBSCRIPTIONS_URL,
+                cookie_file=copy_path,
+                playlist_end=SUBSCRIPTIONS_LIMIT,
+            )
+            rc2, out2, err2 = run_fn(sub_cmd)
+            if rc2 != 0:
+                code, _ = fetchcmd.classify_ytdlp_error(err2)
+                raise RuntimeError("subscriptions probe failed (%s)" % code)
+            sub_count = count_playlist_entries(out2)
+        finally:
+            try:
+                cookies_mod.commit_cookie_copy(
+                    layout.COOKIE_FILE, copy_path, orig_fp)
+            finally:
+                try:
+                    os.unlink(copy_path)
+                except OSError:
+                    pass
+
+    return wl_count, sub_count
+
+
+def main(argv):
+    args = argv[1:]
+    if args == ["--video"]:
+        try:
+            wl_count, sub_count = probe_video_counts()
+        except Exception as exc:
+            fail(str(exc))
+        print("watch later: %d" % wl_count)
+        if sub_count >= SUBSCRIPTIONS_LIMIT:
+            print("subscriptions: %d+ (capped at %d)"
+                  % (sub_count, SUBSCRIPTIONS_LIMIT))
+        else:
+            print("subscriptions: %d" % sub_count)
+        return 0
+
+    user_id = None
+    if len(args) > 1:
+        print("usage: g4-probe [--video | BRAND_ACCOUNT_ID]", file=sys.stderr)
+        return 2
+    if args:
+        if args[0].startswith("-"):
+            print("usage: g4-probe [--video | BRAND_ACCOUNT_ID]",
+                  file=sys.stderr)
+            return 2
+        user_id = args[0].strip()
+        if not user_id or len(user_id) > 80 or any(c in user_id for c in " \t\r\n"):
+            fail("the brand account ID must be a single token without "
+                 "whitespace, at most 80 characters")
+
+    # g4-probe needs ytmusicapi from the venv; re-exec there if we were
+    # started with the system python.
+    try:
+        execenv.ensure(
+            layout.VENV_PYTHON,
+            lambda: importlib.util.find_spec("ytmusicapi") is not None,
+            os.path.abspath(__file__))
+    except execenv.ExecEnvError as exc:
+        fail(str(exc))
+
+    import ytdata  # noqa: E402  (after any re-exec)
+
+    if not os.path.isfile(layout.COOKIE_FILE):
+        fail("no cookie file at %s; run g4-install-cookies first"
+             % layout.COOKIE_FILE)
+
+    svc = ytdata.YtDataService(
+        cookie_path=layout.COOKIE_FILE,
+        brand_account=user_id or "",
+    )
+    try:
+        account_name = svc.check_login()
+        playlists = svc.get_playlists(refresh=True)
+    except ytdata.YtDataError as exc:
+        fail("the YouTube Music login check failed (%s): %s"
+             % (exc.code, exc.message))
+
+    print("account: %s" % account_name)
+    print("library playlists%s: %d"
+          % ((" for user %s" % user_id) if user_id else "", len(playlists)))
+    if not playlists:
+        print("note: 0 playlists returned for this account")
+    else:
+        print("login works")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

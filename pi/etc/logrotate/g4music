@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Felix
+#
+# Rotation for the nginx access log.
+# Installed to /etc/logrotate.d/g4music by setup.sh when the distribution's
+# nginx logrotate rule does not already cover /var/log/nginx/*.log.
+
+/var/log/nginx/g4music-access.log {
+    daily
+    rotate 14
+    missingok
+    notifempty
+    compress
+    delaycompress
+    sharedscripts
+    postrotate
+        [ -f /var/run/nginx.pid ] && kill -USR1 "$(cat /var/run/nginx.pid)"
+    endscript
+}

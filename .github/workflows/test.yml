@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Felix
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-debian13:
+    name: Debian 13 (Python, shell, nftables)
+    runs-on: ubuntu-latest
+    container:
+      image: debian:trixie
+      options: --cap-add=NET_ADMIN
+    steps:
+      - name: Install test dependencies
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends \
+            bash ca-certificates curl gcc git gzip libc6-dev nftables openssl \
+            python3 shellcheck unzip zip
+
+      - uses: actions/checkout@v4
+
+      - name: Run Python unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Check shell syntax (bash -n)
+        run: |
+          bash -n setup.sh
+          bash -n tools/send
+          bash -n tools/imac/g4build.sh
+          bash -n tools/imac/g4drop.sh
+          bash -n app/tests/run.sh
+
+      - name: Run ShellCheck
+        run: |
+          shellcheck setup.sh tools/send tools/imac/g4drop.sh tools/imac/g4build.sh app/tests/run.sh
+
+      - name: Validate nftables firewall template (nft -c)
+        run: |
+          tmp=$(mktemp -d)
+          sed -e 's|@HOME_IFACE@|wlan0|g' -e 's|@HOME_SUBNET@|198.51.100.0/24|g' \
+            pi/etc/nftables/g4.conf > "$tmp/g4.conf"
+          printf 'flush ruleset\ninclude "%s/g4.conf"\n' "$tmp" > "$tmp/nftables.conf"
+          nft -c -f "$tmp/nftables.conf"
+          rm -rf "$tmp"
+
+  macos:
+    name: macOS (Python + Tiger app suite)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Python unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Run G4 Music and G4 Video test suite
+        run: sh app/tests/run.sh

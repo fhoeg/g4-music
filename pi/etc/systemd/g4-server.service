@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Felix
+#
+# systemd unit for g4-server.
+# Installed to /etc/systemd/system/g4-server.service and enabled by setup.sh.
+
+[Unit]
+Description=g4music: YouTube Music and video HTTP server for PowerPC Macs
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=g4music
+Group=g4music
+ExecStart=/opt/g4music/venv/bin/python3 /opt/g4music/bin/g4-server
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/g4music
+ProtectHome=yes
+PrivateTmp=yes
+# MemoryMax is omitted because some Raspberry Pi images disable the memory
+# cgroup controller.  Memory use is bounded by serializing g4-fetch to one
+# process at a time (~340 MB peak RSS with Deno).
+OOMPolicy=continue
+# Do NOT set MemoryDenyWriteExecute: Deno (used by yt-dlp) needs JIT execution.
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

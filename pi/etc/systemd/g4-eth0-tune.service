@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Felix
+#
+# Applies the eth0 sysctl settings once the interface exists.
+# Installed to /etc/systemd/system/g4-eth0-tune.service and enabled by setup.sh.
+
+[Unit]
+Description=g4music: sysctl tuning for eth0 (the iMac cable)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/sysctl -p /etc/sysctl.d/91-g4music-eth0.conf
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

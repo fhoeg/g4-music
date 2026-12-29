@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Felix
+"""Build a classic Mac OS X 10.4 Tiger-compatible .icns file from an RGBA PNG.
+
+Writes only classic 32-bit RGB (PackBits-style RLE) + 8-bit alpha mask pairs:
+  - 16x16:   is32 + s8mk
+  - 32x32:   il32 + l8mk
+  - 48x48:   ih32 + h8mk
+  - 128x128: it32 (with 4 leading zero bytes) + t8mk
+
+Does NOT embed PNG-in-icns chunks for those sizes (modern iconutil output is
+not readable by Tiger's IconServices).  Uses Python 3.9+ stdlib and macOS
+`sips` for high-quality resizing.
+
+Usage:
+  tools/make-icns [input.png] [output.icns]
+  (defaults: icon/vinyl-icon-1024.png -> app/G4Music.icns)
+"""
+
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import zlib
+
+CLASSIC_SIZES = (
+    (16, b"is32", b"s8mk", False),
+    (32, b"il32", b"l8mk", False),
+    (48, b"ih32", b"h8mk", False),
+    (128, b"it32", b"t8mk", True),
+)
+
+
+def _paeth(a, b, c):
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def decode_png_rgba(png_bytes):
+    """Minimal pure-stdlib PNG decoder returning (width, height, rgba_bytes).
+
+    Supports 8-bit non-interlaced PNGs: grayscale (0), RGB (2), indexed (3),
+    gray+alpha (4), and RGBA (6).
+    """
+    if len(png_bytes) < 8 or png_bytes[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("not a PNG file")
+
+    pos = 8
+    width = height = bit_depth = color_type = interlace = None
+    idat_parts = []
+    palette = None
+    trns = None
+
+    while pos + 8 <= len(png_bytes):
+        length, ctype = struct.unpack(">I4s", png_bytes[pos:pos + 8])
+        pos += 8
+        if pos + length + 4 > len(png_bytes):
+            raise ValueError("truncated PNG chunk %r" % ctype)
+        cdata = png_bytes[pos:pos + length]
+        pos += length + 4  # skip CRC
+
+        if ctype == b"IHDR":
+            width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack(
+                ">IIBBBBB", cdata
+            )
+            if comp != 0 or filt != 0:
+                raise ValueError("unsupported PNG compression/filter method")
+        elif ctype == b"PLTE":
+            palette = cdata
+        elif ctype == b"tRNS":
+            trns = cdata
+        elif ctype == b"IDAT":
+            idat_parts.append(cdata)
+        elif ctype == b"IEND":
+            break
+
+    if width is None or height is None:
+        raise ValueError("missing IHDR chunk")
+    if bit_depth != 8:
+        raise ValueError("only 8-bit PNG supported (got %d-bit)" % bit_depth)
+    if interlace != 0:
+        raise ValueError("interlaced PNG not supported")
+
+    bpp_map = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+    if color_type not in bpp_map:
+        raise ValueError("unsupported PNG color type %d" % color_type)
+    bpp = bpp_map[color_type]
+
+    raw = zlib.decompress(b"".join(idat_parts))
+    stride = width * bpp
+    expected_len = height * (1 + stride)
+    if len(raw) < expected_len:
+        raise ValueError("truncated PNG image data")
+
+    prev = bytearray(stride)
+    rows = []
+    idx = 0
+    for _y in range(height):
+        ftype = raw[idx]
+        idx += 1
+        cur = bytearray(raw[idx:idx + stride])
+        idx += stride
+        if ftype == 0:
+            pass
+        elif ftype == 1:
+            for i in range(bpp, stride):
+                cur[i] = (cur[i] + cur[i - bpp]) & 0xFF
+        elif ftype == 2:
+            for i in range(stride):
+                cur[i] = (cur[i] + prev[i]) & 0xFF
+        elif ftype == 3:
+            for i in range(stride):
+                left = cur[i - bpp] if i >= bpp else 0
+                cur[i] = (cur[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(stride):
+                left = cur[i - bpp] if i >= bpp else 0
+                up = prev[i]
+                upleft = prev[i - bpp] if i >= bpp else 0
+                cur[i] = (cur[i] + _paeth(left, up, upleft)) & 0xFF
+        else:
+            raise ValueError("unknown PNG filter type %d" % ftype)
+        rows.append(cur)
+        prev = cur
+
+    out = bytearray(width * height * 4)
+    o = 0
+    if color_type == 6:
+        for row in rows:
+            out[o:o + stride] = row
+            o += stride
+    elif color_type == 2:
+        for row in rows:
+            for x in range(0, stride, 3):
+                out[o] = row[x]
+                out[o + 1] = row[x + 1]
+                out[o + 2] = row[x + 2]
+                out[o + 3] = 255
+                o += 4
+    elif color_type == 0:
+        for row in rows:
+            for v in row:
+                out[o] = v
+                out[o + 1] = v
+                out[o + 2] = v
+                out[o + 3] = 255
+                o += 4
+    elif color_type == 4:
+        for row in rows:
+            for x in range(0, stride, 2):
+                v = row[x]
+                out[o] = v
+                out[o + 1] = v
+                out[o + 2] = v
+                out[o + 3] = row[x + 1]
+                o += 4
+    elif color_type == 3:
+        if palette is None:
+            raise ValueError("indexed PNG missing PLTE")
+        for row in rows:
+            for pi in row:
+                out[o] = palette[pi * 3]
+                out[o + 1] = palette[pi * 3 + 1]
+                out[o + 2] = palette[pi * 3 + 2]
+                out[o + 3] = trns[pi] if (trns is not None and pi < len(trns)) else 255
+                o += 4
+
+    return width, height, bytes(out)
+
+
+def encode_icns_rle_channel(channel_bytes):
+    """Encode one planar channel using Apple ICNS PackBits-like RLE.
+
+    - Literal run (1..128 bytes): control byte = (length - 1) in 0x00..0x7F,
+      followed by `length` raw bytes.
+    - Repeat run (3..130 identical bytes): control byte = (length - 3) + 0x80
+      in 0x80..0xFF, followed by 1 value byte.
+    """
+    data = bytes(channel_bytes)
+    n = len(data)
+    out = bytearray()
+    i = 0
+
+    while i < n:
+        # Check for repeat run of >= 3 identical bytes
+        run_len = 1
+        v = data[i]
+        while i + run_len < n and run_len < 130 and data[i + run_len] == v:
+            run_len += 1
+        if run_len >= 3:
+            out.append((run_len - 3) + 0x80)
+            out.append(v)
+            i += run_len
+            continue
+
+        # Collect literal run (up to 128 bytes), stopping before any repeat >= 3
+        lit_start = i
+        i += 1
+        while i < n and (i - lit_start) < 128:
+            if i + 2 < n and data[i] == data[i + 1] == data[i + 2]:
+                break
+            i += 1
+        lit_len = i - lit_start
+        out.append(lit_len - 1)
+        out.extend(data[lit_start:i])
+
+    return bytes(out)
+
+
+def decode_icns_rle_rgb(payload, pixel_count, has_leading_zeros=False):
+    """Decode an ICNS is32/il32/ih32/it32 RLE payload into (r, g, b) byte planes."""
+    pos = 0
+    if has_leading_zeros:
+        if len(payload) < 4 or payload[:4] != b"\x00\x00\x00\x00":
+            raise ValueError("it32 missing 4 leading zero bytes")
+        pos = 4
+
+    expected = pixel_count * 3
+    out = bytearray()
+    n = len(payload)
+    while pos < n and len(out) < expected:
+        ctrl = payload[pos]
+        pos += 1
+        if ctrl < 0x80:
+            count = ctrl + 1
+            if pos + count > n:
+                raise ValueError("truncated RLE literal")
+            out.extend(payload[pos:pos + count])
+            pos += count
+        else:
+            count = (ctrl - 0x80) + 3
+            if pos >= n:
+                raise ValueError("truncated RLE repeat")
+            out.extend(bytes([payload[pos]]) * count)
+            pos += 1
+
+    if len(out) != expected:
+        raise ValueError(
+            "decoded RLE length %d != expected %d" % (len(out), expected)
+        )
+    if pos != n:
+        raise ValueError("trailing %d bytes after RLE payload" % (n - pos))
+
+    return (
+        bytes(out[0:pixel_count]),
+        bytes(out[pixel_count:pixel_count * 2]),
+        bytes(out[pixel_count * 2:pixel_count * 3]),
+    )
+
+
+def encode_icns_from_rgba_map(rgba_by_size):
+    """Build classic Tiger .icns bytes from {size: (w, h, rgba_bytes)}."""
+    chunks = bytearray()
+    for size, rgb_type, mask_type, leading_zeros in CLASSIC_SIZES:
+        if size not in rgba_by_size:
+            raise ValueError("missing required size %dx%d" % (size, size))
+        w, h, rgba = rgba_by_size[size]
+        if w != size or h != size or len(rgba) != size * size * 4:
+            raise ValueError("size mismatch for %dx%d" % (size, size))
+
+        r_plane = rgba[0::4]
+        g_plane = rgba[1::4]
+        b_plane = rgba[2::4]
+        a_plane = rgba[3::4]
+
+        rgb_payload = bytearray()
+        if leading_zeros:
+            rgb_payload.extend(b"\x00\x00\x00\x00")
+        rgb_payload.extend(encode_icns_rle_channel(r_plane))
+        rgb_payload.extend(encode_icns_rle_channel(g_plane))
+        rgb_payload.extend(encode_icns_rle_channel(b_plane))
+
+        # Classic ICNS requires RLE payload length != w*h*4 for non-it32 chunks
+        if not leading_zeros and len(rgb_payload) == size * size * 4:
+            raise ValueError("RLE payload collided with uncompressed size for %r" % rgb_type)
+
+        chunks.extend(struct.pack(">4sI", rgb_type, 8 + len(rgb_payload)))
+        chunks.extend(rgb_payload)
+
+        chunks.extend(struct.pack(">4sI", mask_type, 8 + len(a_plane)))
+        chunks.extend(a_plane)
+
+    total_len = 8 + len(chunks)
+    return struct.pack(">4sI", b"icns", total_len) + bytes(chunks)
+
+
+def decode_icns(icns_bytes):
+    """Parse classic .icns bytes and return {size: (w, h, rgba_bytes)}."""
+    if len(icns_bytes) < 8 or icns_bytes[:4] != b"icns":
+        raise ValueError("not an icns file")
+    total_len = struct.unpack(">I", icns_bytes[4:8])[0]
+    if total_len != len(icns_bytes):
+        raise ValueError("icns header length %d != file size %d" % (total_len, len(icns_bytes)))
+
+    raw_chunks = {}
+    pos = 8
+    while pos < total_len:
+        if pos + 8 > total_len:
+            raise ValueError("truncated icns chunk header")
+        ctype, clen = struct.unpack(">4sI", icns_bytes[pos:pos + 8])
+        if clen < 8 or pos + clen > total_len:
+            raise ValueError("invalid icns chunk length %d for %r" % (clen, ctype))
+        raw_chunks[ctype] = icns_bytes[pos + 8:pos + clen]
+        pos += clen
+
+    decoded = {}
+    for size, rgb_type, mask_type, leading_zeros in CLASSIC_SIZES:
+        if rgb_type not in raw_chunks or mask_type not in raw_chunks:
+            raise ValueError("missing classic chunk pair %r/%r" % (rgb_type, mask_type))
+        pixel_count = size * size
+        r_plane, g_plane, b_plane = decode_icns_rle_rgb(
+            raw_chunks[rgb_type], pixel_count, has_leading_zeros=leading_zeros
+        )
+        a_plane = raw_chunks[mask_type]
+        if len(a_plane) != pixel_count:
+            raise ValueError("mask %r length %d != %d" % (mask_type, len(a_plane), pixel_count))
+
+        rgba = bytearray(pixel_count * 4)
+        rgba[0::4] = r_plane
+        rgba[1::4] = g_plane
+        rgba[2::4] = b_plane
+        rgba[3::4] = a_plane
+        decoded[size] = (size, size, bytes(rgba))
+
+    return decoded, set(raw_chunks.keys())
+
+
+def resize_png_with_sips(src_png, size, dst_png):
+    """Resize src_png to size x size PNG using macOS sips."""
+    proc = subprocess.run(
+        ["sips", "-z", str(size), str(size), "-s", "format", "png", src_png, "--out", dst_png],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError("sips failed for %dx%d: %s" % (size, size, proc.stderr.strip()))
+
+
+def build_icns(src_png, dst_icns):
+    """Convert src_png into Tiger-compatible dst_icns and self-verify roundtrip."""
+    tmp_dir = tempfile.mkdtemp(prefix="g4icns.")
+    try:
+        rgba_by_size = {}
+        for size, _rgb, _mask, _lz in CLASSIC_SIZES:
+            resized = os.path.join(tmp_dir, "icon_%d.png" % size)
+            resize_png_with_sips(src_png, size, resized)
+            with open(resized, "rb") as fh:
+                w, h, rgba = decode_png_rgba(fh.read())
+            if w != size or h != size:
+                raise RuntimeError("sips produced %dx%d instead of %dx%d" % (w, h, size, size))
+            rgba_by_size[size] = (w, h, rgba)
+
+        icns_data = encode_icns_from_rgba_map(rgba_by_size)
+
+        # Self-verify exact roundtrip before writing
+        decoded, chunk_types = decode_icns(icns_data)
+        for size, _rgb, _mask, _lz in CLASSIC_SIZES:
+            if decoded[size] != rgba_by_size[size]:
+                raise RuntimeError("roundtrip mismatch for %dx%d" % (size, size))
+
+        dst_dir = os.path.dirname(os.path.abspath(dst_icns))
+        if dst_dir and not os.path.isdir(dst_dir):
+            os.makedirs(dst_dir, exist_ok=True)
+        tmp_out = dst_icns + ".tmp.%d" % os.getpid()
+        with open(tmp_out, "wb") as fh:
+            fh.write(icns_data)
+        os.replace(tmp_out, dst_icns)
+        return len(icns_data), sorted(t.decode("ascii") for t in chunk_types)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else argv
+    here = os.path.dirname(os.path.abspath(__file__))
+    root = os.path.dirname(here)
+    if len(args) == 0:
+        src = os.path.join(root, "icon", "vinyl-icon-1024.png")
+        dst = os.path.join(root, "app", "G4Music.icns")
+    elif len(args) == 2:
+        src, dst = args[0], args[1]
+    else:
+        print("usage: tools/make-icns [input.png output.icns]", file=sys.stderr)
+        return 2
+
+    if not os.path.isfile(src):
+        print("make-icns: input not found: %s" % src, file=sys.stderr)
+        return 1
+
+    size_bytes, types = build_icns(src, dst)
+    print("wrote %s (%d bytes, chunks: %s)" % (dst, size_bytes, ", ".join(types)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

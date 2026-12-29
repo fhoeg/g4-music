@@ -1,0 +1,715 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Felix
+"""g4-fetch: fetch one YouTube Music track and publish it for the iMac.
+
+Run on the Pi as the g4music user:
+
+    sudo -u g4music /opt/g4music/bin/g4-fetch <music URL or 11-character ID>
+    sudo -u g4music /opt/g4music/bin/g4-fetch <ID> --mp3     # MP3 fallback
+    sudo -u g4music /opt/g4music/bin/g4-fetch <ID> --diagnose
+    g4-fetch --allow-signed-out <ID>
+
+Behavior:
+- Gives yt-dlp a 0600 copy of the cookie file in work/ and atomically
+  replaces the original afterwards only if login is still present and the
+  original did not change meanwhile.
+- Writes <ID>.json metadata (fixed fields) and best-effort <ID>.jpg cover.
+- Handles SIGTERM cleanly by stopping the active child process group and
+  cleaning up work files without touching preexisting published files.
+- Returns structured exit codes per error type (fetchcmd.EXIT_*).
+"""
+
+import errno
+import glob
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+_LIB = os.path.normpath(os.path.join(HERE, "..", "lib"))
+if _LIB not in sys.path:
+    sys.path.insert(0, _LIB)
+
+import cache as cache_mod  # noqa: E402
+import config as config_mod  # noqa: E402
+import cookies as cookies_mod  # noqa: E402
+import fetchcmd  # noqa: E402
+import ids  # noqa: E402
+import layout  # noqa: E402
+import mp4check  # noqa: E402
+import playlists  # noqa: E402
+
+
+class FetchError(Exception):
+    def __init__(self, message, exit_code=fetchcmd.EXIT_INTERNAL):
+        super(FetchError, self).__init__(message)
+        self.exit_code = exit_code
+
+
+class TerminatedError(BaseException):
+    """Raised inside the SIGTERM handler to trigger clean unwinding."""
+
+
+class UsageError(Exception):
+    """Bad command line; the empty message means "print the usage"."""
+
+
+# Active child subprocess, so SIGTERM can terminate its process group.
+_active_proc = None
+_terminated = False
+
+
+def _sigterm_handler(signum, frame):
+    global _terminated
+    _terminated = True
+    proc = _active_proc
+    if proc is not None and proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+    raise TerminatedError("terminated by SIGTERM")
+
+
+def parse_options(args):
+    """Parse all g4-fetch CLI options, returning a dict."""
+    make_mp3 = do_diagnose = require_premium = allow_signed_out = False
+    wait_lock = False
+    client = None
+    rest = []
+    args = list(args)
+    while args:
+        arg = args.pop(0)
+        if arg == "--":
+            rest.extend(args)
+            args = []
+        elif arg == "--mp3":
+            make_mp3 = True
+        elif arg == "--diagnose":
+            do_diagnose = True
+        elif arg == "--premium-only":
+            require_premium = True
+        elif arg == "--allow-signed-out":
+            allow_signed_out = True
+        elif arg == "--wait":
+            wait_lock = True
+        elif arg == "--client":
+            if not args:
+                raise UsageError("--client needs a value")
+            client = args.pop(0)
+        elif arg.startswith("--"):
+            raise UsageError("unknown option %r" % arg)
+        else:
+            rest.append(arg)
+    if len(rest) != 1:
+        raise UsageError("")
+    try:
+        fetchcmd.validate_client(client)
+    except ValueError as exc:
+        raise UsageError(str(exc))
+    return {
+        "make_mp3": make_mp3,
+        "do_diagnose": do_diagnose,
+        "client": client,
+        "require_premium": require_premium,
+        "allow_signed_out": allow_signed_out,
+        "wait": wait_lock,
+        "rest": rest,
+    }
+
+
+def parse_args(args):
+    """Parse g4-fetch's options.  Keeps the step 1 5-tuple signature."""
+    opts = parse_options(args)
+    return (opts["make_mp3"], opts["do_diagnose"], opts["client"],
+            opts["require_premium"], opts["rest"])
+
+
+def eprint(msg):
+    print("g4-fetch: %s" % ids.redact_urls(msg), file=sys.stderr, flush=True)
+
+
+def run(cmd, **kw):
+    """Run a child command in its own process group so SIGTERM stops it cleanly."""
+    global _active_proc
+    # Put the venv's bin directory on PATH so yt-dlp's JavaScript runtime
+    # (Deno, installed with the [deno] extra) is found even when g4-fetch
+    # runs under sudo, where PATH is usually reduced to the system dirs.
+    env = dict(os.environ)
+    venv_bin = os.path.dirname(layout.YTDLP_BIN)
+    env["PATH"] = venv_bin + os.pathsep + env.get("PATH", "")
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        start_new_session=True,
+        **kw
+    )
+    _active_proc = proc
+    try:
+        stdout, stderr = proc.communicate()
+    except BaseException:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+        raise
+    finally:
+        if _active_proc is proc:
+            _active_proc = None
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
+# --- locking ---------------------------------------------------------------
+
+class FetchLock(object):
+    """Only one fetch at a time."""
+
+    def __init__(self, path, wait_seconds=0.0):
+        self.path = path
+        self.wait_seconds = max(0.0, float(wait_seconds))
+        self.fd = None
+
+    def __enter__(self):
+        import fcntl
+        self.fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+        deadline = time.monotonic() + self.wait_seconds
+        announced_wait = False
+        while True:
+            if _terminated:
+                os.close(self.fd)
+                self.fd = None
+                raise TerminatedError("terminated while waiting for fetch lock")
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except OSError:
+                if self.wait_seconds <= 0.0 or time.monotonic() >= deadline:
+                    os.close(self.fd)
+                    self.fd = None
+                    raise FetchError(
+                        "another fetch is already running; "
+                        "try again when it has finished",
+                        exit_code=fetchcmd.EXIT_BUSY,
+                    )
+                if not announced_wait:
+                    announced_wait = True
+                    eprint("waiting for another fetch to finish...")
+                try:
+                    time.sleep(min(0.1, max(0.01, deadline - time.monotonic())))
+                except BaseException:
+                    os.close(self.fd)
+                    self.fd = None
+                    raise
+
+    def __exit__(self, *exc):
+        import fcntl
+        if self.fd is not None:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+            os.close(self.fd)
+            self.fd = None
+        return False
+
+
+# --- helpers ----------------------------------------------------------------
+
+def parse_print_lines(stdout):
+    """Pull key=value lines out of yt-dlp's --print output."""
+    info = {}
+    for line in (stdout or "").splitlines():
+        if "=" in line:
+            key, _, value = line.partition("=")
+            if key in ("FORMAT", "DURATION", "TITLE", "ARTIST", "ALBUM",
+                       "CHANNEL", "EXTRACT_AT", "IS_LIVE", "LIVE_STATUS",
+                       "RAW_DURATION") and key not in info:
+                val = value.strip()
+                if val == "NA":
+                    val = ""
+                info[key] = val
+    return info
+
+
+def find_downloaded_file(video_id):
+    """The one finished file yt-dlp left in the work directory."""
+    candidates = [p for p in glob.glob(os.path.join(layout.WORK_DIR,
+                                                    video_id + ".*"))
+                  if os.path.isfile(p)]
+    if not candidates:
+        raise FetchError(
+            "yt-dlp reported success but left no file in %s" % layout.WORK_DIR,
+            exit_code=fetchcmd.EXIT_YOUTUBE_CHANGED,
+        )
+    if len(candidates) > 1:
+        raise FetchError(
+            "expected one downloaded file, found %d: %s"
+            % (len(candidates),
+               ", ".join(sorted(os.path.basename(c) for c in candidates))),
+            exit_code=fetchcmd.EXIT_INTERNAL,
+        )
+    return candidates[0]
+
+
+def probe_audio(path):
+    """Check with ffprobe: AAC-LC, stereo, plausible duration."""
+    proc = run(fetchcmd.ffprobe_cmd(path))
+    if proc.returncode != 0:
+        raise FetchError("ffprobe failed on the downloaded file",
+                         exit_code=fetchcmd.EXIT_YOUTUBE_CHANGED)
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        raise FetchError("ffprobe produced no readable report",
+                         exit_code=fetchcmd.EXIT_YOUTUBE_CHANGED)
+    streams = [s for s in data.get("streams", [])
+               if s.get("codec_type") == "audio"]
+    if len(streams) != 1:
+        raise FetchError("expected exactly one audio stream, found %d"
+                         % len(streams),
+                         exit_code=fetchcmd.EXIT_YOUTUBE_CHANGED)
+    stream = streams[0]
+    codec = stream.get("codec_name", "")
+    profile = (stream.get("profile") or "").upper()
+    channels = stream.get("channels", 0)
+    if codec != "aac":
+        raise FetchError("the audio codec is %r, not AAC" % codec,
+                         exit_code=fetchcmd.EXIT_YOUTUBE_CHANGED)
+    if "LC" not in profile and profile not in ("AAC LC", ""):
+        raise FetchError(
+            "the AAC profile is %r, not LC (HE-AAC / itag 139 is not allowed)" % profile,
+            exit_code=fetchcmd.EXIT_YOUTUBE_CHANGED,
+        )
+    if channels != 2:
+        raise FetchError("expected 2 channels, found %d" % channels,
+                         exit_code=fetchcmd.EXIT_YOUTUBE_CHANGED)
+    duration = None
+    try:
+        duration = float(data.get("format", {}).get("duration", ""))
+    except (TypeError, ValueError):
+        try:
+            duration = float(stream.get("duration", ""))
+        except (TypeError, ValueError):
+            pass
+    if duration is None or not (1.0 <= duration <= 3 * 3600):
+        raise FetchError("implausible track duration: %r" % duration,
+                         exit_code=fetchcmd.EXIT_YOUTUBE_CHANGED)
+    bit_rate = None
+    try:
+        bit_rate = int(stream.get("bit_rate") or
+                       data.get("format", {}).get("bit_rate") or 0)
+    except (TypeError, ValueError):
+        pass
+    return duration, bit_rate
+
+
+# --- diagnose ---------------------------------------------------------------
+
+_PREMIUM_HINT = "Detected YouTube Premium subscription"
+
+
+def cleanup(video_id, keep=()):
+    """Remove what a failed fetch left behind.
+
+    Nothing half-finished may stay in media; work files
+    are cleaned too so the next run starts fresh.  Paths in `keep` are
+    published files that already existed before this run started - a
+    failed re-fetch must not destroy the previous good copy.
+    """
+    keep = set(keep)
+    patterns = [os.path.join(layout.WORK_DIR, video_id + ".*")]
+    for name in (video_id + ".m4a", video_id + ".m3u", video_id + ".pls",
+                 video_id + ".json", video_id + ".jpg",
+                 video_id + ".mp3", video_id + "-mp3.m3u",
+                 video_id + "-mp3.pls"):
+        patterns.append(os.path.join(layout.MEDIA_DIR, name))
+    for pattern in patterns:
+        for path in glob.glob(pattern):
+            if path in keep:
+                continue
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+
+def _prepare_cookies(work_dir, allow_signed_out):
+    """Prepare a 0600 cookie copy in work_dir, or (None, None) when signed out."""
+    if not os.path.isfile(layout.COOKIE_FILE):
+        if allow_signed_out:
+            return None, None
+        raise FetchError(
+            "no cookie file installed at %s; run g4-install-cookies first"
+            % layout.COOKIE_FILE,
+            exit_code=fetchcmd.EXIT_LOGIN_REQUIRED,
+        )
+    copy_name = "cookies.%d.txt" % os.getpid()
+    try:
+        return cookies_mod.prepare_cookie_copy(
+            layout.COOKIE_FILE, work_dir, name=copy_name)
+    except OSError:
+        raise FetchError("could not prepare cookie copy",
+                         exit_code=fetchcmd.EXIT_INTERNAL)
+
+
+def _remove_cookie_copy(copy_path):
+    if copy_path:
+        try:
+            os.unlink(copy_path)
+        except OSError:
+            pass
+
+
+def diagnose(video_id, client=None, allow_signed_out=False):
+    """Print available audio formats and selected yt-dlp diagnostic lines."""
+    eprint("diagnose: this still performs one YouTube extraction; it does "
+           "not publish anything")
+    copy_path, orig_fp = _prepare_cookies(layout.WORK_DIR, allow_signed_out)
+    try:
+        json_proc = run(fetchcmd.yt_dlp_json_cmd(
+            video_id, client, cookie_file=copy_path))
+        if json_proc.returncode == 0 and json_proc.stdout.strip():
+            try:
+                data = json.loads(json_proc.stdout)
+            except ValueError:
+                data = None
+            if data:
+                print("formats (id, ext, note, abr kbps, tbr kbps, protocol):")
+                for fmt in data.get("formats", []):
+                    if fmt.get("vcodec") not in (None, "none"):
+                        continue  # audio only
+                    print("  %-6s %-5s %-14s abr=%-7s tbr=%-7s %s" % (
+                        fmt.get("format_id"), fmt.get("ext"),
+                        fmt.get("format_note") or "",
+                        fmt.get("abr"), fmt.get("tbr"),
+                        fmt.get("protocol")))
+                have = {f.get("format_id") for f in data.get("formats", [])}
+                print("itag 141 offered: %s" % ("yes" if "141" in have else "NO"))
+                print("itag 140 offered: %s" % ("yes" if "140" in have else "NO"))
+
+        verbose_proc = run(fetchcmd.yt_dlp_verbose_cmd(
+            video_id, client, cookie_file=copy_path))
+        if verbose_proc.returncode != 0 and not (verbose_proc.stderr or
+                                                 verbose_proc.stdout):
+            eprint("diagnose: the verbose run failed with no output")
+            return
+        # yt-dlp writes some progress lines to stdout and the verbose log to
+        # stderr; scan both, but print only allowlisted lines.
+        output = "%s\n%s" % (verbose_proc.stdout or "",
+                             verbose_proc.stderr or "")
+        printed = list(fetchcmd.diagnose_lines(output))
+        for line in printed:
+            print(line)
+        if not any(_PREMIUM_HINT in line for line in printed):
+            print("no %r line found in the verbose run" % _PREMIUM_HINT)
+    finally:
+        if copy_path and orig_fp and not _terminated:
+            cookies_mod.commit_cookie_copy(layout.COOKIE_FILE, copy_path, orig_fp)
+        _remove_cookie_copy(copy_path)
+
+
+# --- main --------------------------------------------------------------------
+
+USAGE = ("usage: g4-fetch [--wait] [--mp3] [--premium-only] [--diagnose] "
+         "[--allow-signed-out] [--client <name>] "
+         "<youtube URL or 11-character ID>\n"
+         "  --wait: wait up to 5 minutes for an existing fetch lock\n"
+         "  --client: one of %s\n"
+         "  --premium-only: refuse to publish 128 kbps (itag 140)\n"
+         "  --allow-signed-out: allow fetching without a login (128 kbps)"
+         % ", ".join(fetchcmd.ALLOWED_CLIENTS))
+
+
+def _lock_wait_seconds():
+    raw = os.environ.get("G4MUSIC_LOCK_WAIT", "300")
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 300.0
+
+
+def main(argv):
+    global _terminated
+    _terminated = False
+    signal.signal(signal.SIGTERM, _sigterm_handler)
+
+    try:
+        opts = parse_options(argv[1:])
+    except UsageError as exc:
+        if str(exc):
+            eprint(str(exc))
+        eprint(USAGE)
+        return fetchcmd.EXIT_BAD_REQUEST
+
+    make_mp3 = opts["make_mp3"]
+    do_diagnose = opts["do_diagnose"]
+    client = opts["client"]
+    require_premium = opts["require_premium"]
+    allow_signed_out = opts["allow_signed_out"]
+    wait_lock = opts["wait"]
+    rest = opts["rest"]
+
+    try:
+        video_id = ids.parse_video_id(rest[0])
+    except ids.VideoIdError as exc:
+        eprint("refusing this input: %s" % exc)
+        return fetchcmd.EXIT_BAD_REQUEST
+
+    if not allow_signed_out and not os.path.isfile(layout.COOKIE_FILE):
+        eprint("no cookie file installed at %s; run g4-install-cookies first"
+               % layout.COOKIE_FILE)
+        return fetchcmd.EXIT_LOGIN_REQUIRED
+
+    os.makedirs(layout.WORK_DIR, exist_ok=True)
+    os.makedirs(layout.MEDIA_DIR, exist_ok=True)
+
+    lock_wait = _lock_wait_seconds() if wait_lock else 0.0
+
+    try:
+        with FetchLock(os.path.join(layout.WORK_DIR, "fetch.lock"),
+                       wait_seconds=lock_wait):
+            # Clean any leftover cookie copies from a previously SIGKILLed run.
+            cookies_mod.cleanup_stale_copies(layout.WORK_DIR, force=True)
+            if do_diagnose:
+                diagnose(video_id, client, allow_signed_out=allow_signed_out)
+                return fetchcmd.EXIT_OK
+            return do_fetch(video_id, make_mp3, client, require_premium,
+                            allow_signed_out=allow_signed_out)
+    except FetchError as exc:
+        eprint(str(exc))
+        return exc.exit_code
+    except OSError as exc:
+        if exc.errno == errno.ENOSPC:
+            eprint("no space left on device")
+            return fetchcmd.EXIT_DISK_FULL
+        eprint("filesystem error: %s" % exc.__class__.__name__)
+        return fetchcmd.EXIT_INTERNAL
+    except TerminatedError:
+        eprint("terminated")
+        return fetchcmd.EXIT_TERMINATED
+    except KeyboardInterrupt:
+        eprint("interrupted")
+        return fetchcmd.EXIT_INTERRUPTED
+
+
+def do_fetch(video_id, make_mp3, client=None, require_premium=False,
+             allow_signed_out=False):
+    work = layout.WORK_DIR
+
+    # Start from a clean work directory for this ID.
+    for leftover in glob.glob(os.path.join(work, video_id + ".*")):
+        os.remove(leftover)
+
+    # A failed run may clean up after itself, but must not destroy a
+    # file an earlier successful run already published.
+    preexisting = set(glob.glob(os.path.join(layout.MEDIA_DIR,
+                                             video_id + ".*")))
+    try:
+        return _do_fetch(video_id, make_mp3, client, require_premium,
+                         allow_signed_out, work)
+    except BaseException:
+        cleanup(video_id, keep=preexisting)
+        raise
+
+
+def _do_fetch(video_id, make_mp3, client, require_premium,
+              allow_signed_out, work):
+    copy_path, orig_fp = _prepare_cookies(work, allow_signed_out)
+    login_lost = False
+    try:
+        cmd = fetchcmd.yt_dlp_cmd(
+            video_id, work, client, cookie_file=copy_path)
+        t0 = time.monotonic()
+        t0_wall = time.time()  # EXTRACT_AT is an epoch timestamp, not monotonic
+        proc = run(cmd)
+        fetch_seconds = time.monotonic() - t0
+    finally:
+        if copy_path and orig_fp and not _terminated:
+            outcome = cookies_mod.commit_cookie_copy(
+                layout.COOKIE_FILE, copy_path, orig_fp)
+            if outcome == "login_lost":
+                login_lost = True
+        _remove_cookie_copy(copy_path)
+
+    if proc.returncode != 0:
+        err_code, exit_code = fetchcmd.classify_ytdlp_error(
+            proc.stderr, login_lost=login_lost)
+        # Show only short redacted error info; never dump raw URLs or cookies.
+        eprint("yt-dlp failed (exit %d, error=%s)" % (proc.returncode, err_code))
+        raise FetchError(
+            "the download did not finish (%s); nothing was published" % err_code,
+            exit_code=exit_code,
+        )
+
+    info = parse_print_lines(proc.stdout)
+    itag = info.get("FORMAT", "?")
+    if itag not in ("141", "140"):
+        raise FetchError(
+            "yt-dlp chose format %r, but only 141 or 140 is allowed" % itag,
+            exit_code=fetchcmd.EXIT_YOUTUBE_CHANGED,
+        )
+    if login_lost and itag == "140" and not allow_signed_out:
+        raise FetchError(
+            "login expired during fetch (LOGIN_INFO removed) and only itag "
+            "140 was offered; nothing was published",
+            exit_code=fetchcmd.EXIT_LOGIN_REQUIRED,
+        )
+    if itag == "140" and require_premium:
+        raise FetchError(
+            "only itag 140 (128 kbps) was offered and --premium-only is "
+            "set, so nothing was published.  Check the login first: "
+            "g4-fetch --diagnose %s (look for 'Detected YouTube Premium "
+            "subscription')." % video_id,
+            exit_code=fetchcmd.EXIT_LOGIN_REQUIRED,
+        )
+    if itag == "140":
+        print("=" * 66)
+        print("WARNING: published itag 140 (128 kbps AAC), NOT 141 "
+              "(256 kbps).")
+        print("140 is what YouTube offers WITHOUT a working Premium "
+              "login.")
+        print("If you expected 256 kbps, the login has most likely "
+              "failed or the cookies have expired.  Check:")
+        print("    g4-fetch --diagnose %s" % video_id)
+        print("(look for 'Detected YouTube Premium subscription').")
+        print("=" * 66)
+    if client:
+        print("note: forced player client %s" % client)
+
+    # Split extraction from download with the pre_process timestamp; if
+    # yt-dlp did not print it, report the combined time only.
+    extract_seconds = None
+    try:
+        extract_seconds = max(0.0, float(info["EXTRACT_AT"]) - t0_wall)
+    except (KeyError, TypeError, ValueError):
+        pass
+    download_seconds = None
+    if extract_seconds is not None:
+        download_seconds = max(0.0, fetch_seconds - extract_seconds)
+
+    downloaded = find_downloaded_file(video_id)
+    duration, bit_rate = probe_audio(downloaded)
+    title = ids.clean_text(info.get("TITLE")) or video_id
+    artist = ids.clean_text(info.get("ARTIST"))
+    album = ids.clean_text(info.get("ALBUM"))
+
+    t1 = time.monotonic()
+    fixed = os.path.join(work, video_id + ".fixed.m4a")
+    repack = run(fetchcmd.ffmpeg_repack_cmd(downloaded, fixed, title, artist))
+    repack_seconds = time.monotonic() - t1
+    if repack.returncode != 0:
+        raise FetchError("ffmpeg repackaging failed (exit %d)"
+                         % repack.returncode,
+                         exit_code=fetchcmd.EXIT_INTERNAL)
+    os.remove(downloaded)
+
+    result = mp4check.check_file(fixed)
+    if not result.ok:
+        raise FetchError(
+            "the repackaged file failed the box-order check: %s"
+            % "; ".join(result.problems),
+            exit_code=fetchcmd.EXIT_YOUTUBE_CHANGED,
+        )
+
+    # Publish companion files BEFORE the .m4a so a track never appears as
+    # "ready" without its .json metadata or cover, and a skip/SIGTERM during
+    # cover download cannot delete a published .m4a.
+    size = os.path.getsize(fixed)
+    kbps = int(round(bit_rate / 1000.0)) if bit_rate else (
+        256 if itag == "141" else 128)
+    url = "%s/%s.m4a" % (layout.MEDIA_URL_BASE, video_id)
+    for tmp in playlists.write_pair(layout.WORK_DIR, video_id, url, title,
+                                    duration):
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, os.path.join(layout.MEDIA_DIR, os.path.basename(tmp)))
+
+    cm = cache_mod.CacheManager(layout.MEDIA_DIR)
+    # Cover fetch is best-effort and never blocks or fails audio playback.
+    cm.fetch_cover(video_id)
+    cm.write_meta(video_id, {
+        "id": video_id,
+        "title": title,
+        "artist": artist,
+        "album": album,
+        "duration": int(round(duration)),
+        "itag": itag,
+        "kbps": kbps,
+        "size": size,
+    })
+
+    # Publish the .m4a LAST in one atomic step.
+    dst = os.path.join(layout.MEDIA_DIR, video_id + ".m4a")
+    os.chmod(fixed, 0o644)
+    os.replace(fixed, dst)
+
+    if extract_seconds is not None:
+        timing = ("extraction %.1f s, download %.1f s, repackage %.1f s"
+                  % (extract_seconds, download_seconds, repack_seconds))
+    else:
+        timing = ("fetch (extract+download) %.1f s, repackage %.1f s"
+                  % (fetch_seconds, repack_seconds))
+    print("published %s.m4a  itag %s%s  %s kbps  %d bytes  %s"
+          % (video_id, itag, "" if itag == "141" else " (fallback)",
+             kbps if kbps else "?", size, timing))
+    print("play with: %s/%s.m3u" % (layout.MEDIA_URL_BASE, video_id))
+
+    if make_mp3:
+        mp3_tmp = os.path.join(work, video_id + ".mp3")
+        t2 = time.monotonic()
+        enc = run(fetchcmd.ffmpeg_mp3_cmd(dst, mp3_tmp))
+        mp3_seconds = time.monotonic() - t2
+        if enc.returncode != 0:
+            raise FetchError("MP3 encoding failed (exit %d)" % enc.returncode,
+                             exit_code=fetchcmd.EXIT_INTERNAL)
+        mp3_dst = os.path.join(layout.MEDIA_DIR, video_id + ".mp3")
+        os.chmod(mp3_tmp, 0o644)
+        os.replace(mp3_tmp, mp3_dst)
+        mp3_url = "%s/%s.mp3" % (layout.MEDIA_URL_BASE, video_id)
+        for tmp in playlists.write_pair(layout.WORK_DIR, "%s-mp3" % video_id,
+                                        mp3_url, title, duration):
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, os.path.join(layout.MEDIA_DIR,
+                                         os.path.basename(tmp)))
+        print("published %s.mp3  320 kbps MP3  encode %.1f s"
+              % (video_id, mp3_seconds))
+        print("play with: %s/%s-mp3.m3u" % (layout.MEDIA_URL_BASE, video_id))
+
+    return fetchcmd.EXIT_OK
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv))
+    except FetchError as exc:
+        eprint(str(exc))
+        sys.exit(exc.exit_code)
+    except TerminatedError:
+        eprint("terminated")
+        sys.exit(fetchcmd.EXIT_TERMINATED)

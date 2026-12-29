@@ -1,0 +1,1115 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Felix
+"""g4-server: YouTube Music and video HTTP server for PowerPC Macs.
+
+Serves:
+- HTML 4.01 pages for Safari 2: /, /playlist, /search, /play
+- XML property list (and ?format=json) API:
+    GET  /api/status
+    GET  /api/playlists[?refresh=1]
+    GET  /api/playlist?id=...[&refresh=1]
+    GET  /api/search?q=...[&kind=songs|videos|albums]
+    POST /api/prepare   (body: id=...&next=...)
+    GET  /api/track?id=...
+
+Listens on 127.0.0.1:8081 behind nginx (which serves /media/ directly).
+Standard library plus ytmusicapi (via pi/lib/ytdata.py).
+"""
+
+import base64
+import importlib.metadata
+import importlib.util
+import json
+import mimetypes
+import os
+import plistlib
+import signal
+import subprocess
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+_LIB = os.path.normpath(os.path.join(HERE, "..", "lib"))
+if _LIB not in sys.path:
+    sys.path.insert(0, _LIB)
+
+import cache as cache_mod  # noqa: E402
+import config as config_mod  # noqa: E402
+import cookies as cookies_mod  # noqa: E402
+import execenv  # noqa: E402
+import fetchqueue  # noqa: E402
+import ids  # noqa: E402
+import layout  # noqa: E402
+import pages  # noqa: E402
+import videosearch  # noqa: E402
+import videostream  # noqa: E402
+import ytdata  # noqa: E402
+
+API_VERSION = 1
+MAX_BODY_BYTES = 4096
+
+_MEDIA_MIME = {
+    ".m4a": "audio/x-m4a",
+    ".mp3": "audio/mpeg",
+    ".aac": "audio/aac",
+    ".mp4": "video/mp4",
+    ".m3u": "audio/x-mpegurl",
+    ".pls": "audio/x-scpls",
+    ".jpg": "image/jpeg",
+    ".json": "application/json; charset=utf-8",
+}
+
+
+def detect_versions():
+    """Return installed versions of yt-dlp and ytmusicapi without crashing."""
+    ytm_ver = "unknown"
+    try:
+        ytm_ver = importlib.metadata.version("ytmusicapi")
+    except Exception:
+        pass
+
+    ytdlp_ver = "unknown"
+    try:
+        ytdlp_ver = importlib.metadata.version("yt-dlp")
+    except Exception:
+        if os.path.isfile(layout.YTDLP_BIN):
+            try:
+                proc = subprocess.run(
+                    [layout.YTDLP_BIN, "--version"],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    text=True, timeout=5,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    ytdlp_ver = proc.stdout.strip().splitlines()[0]
+            except Exception:
+                pass
+    return {
+        "yt_dlp": ids.clean_text(ytdlp_ver) or "unknown",
+        "ytmusicapi": ids.clean_text(ytm_ver) or "unknown",
+    }
+
+
+def _json_encode_bytes(obj):
+    if isinstance(obj, (bytes, bytearray)):
+        return base64.b64encode(bytes(obj)).decode("ascii")
+    if isinstance(obj, dict):
+        return {k: _json_encode_bytes(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_json_encode_bytes(v) for v in obj]
+    return obj
+
+
+def serialize_api(payload, fmt="plist"):
+    """Encode an API payload as XML property list or JSON bytes."""
+    cleaned = ids.clean_plist_value(payload)
+    if fmt == "json":
+        json_ready = _json_encode_bytes(cleaned)
+        body = json.dumps(json_ready, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        return body, "application/json; charset=utf-8"
+    body = plistlib.dumps(cleaned, fmt=plistlib.FMT_XML, sort_keys=True)
+    return body, "application/xml; charset=utf-8"
+
+
+def _log(msg):
+    print("g4-server: %s" % ids.redact_urls(msg), file=sys.stderr, flush=True)
+
+
+class G4App(object):
+    """Application state shared by all HTTP request threads."""
+
+    def __init__(self, cfg, data_service, cache_mgr, queue,
+                 versions=None, serve_media=False, log_fn=None,
+                 video_search=None, video_stream=None):
+        self.config = cfg
+        self.data = data_service
+        self.cache = cache_mgr
+        self.queue = queue
+        self.video_search = video_search
+        self.video_stream = video_stream
+        self.versions = dict(versions or detect_versions())
+        self.serve_media = bool(serve_media)
+        self.log = log_fn or _log
+
+    def status_payload(self):
+        login_state, account_name = self.data.get_login_info()
+        payload = {
+            "ok": True,
+            "api_version": API_VERSION,
+            "login": login_state,
+            "cache_bytes": self.cache.total_bytes(),
+            "cache_limit_bytes": self.config.cache_limit_bytes,
+            "cached_tracks": self.cache.track_count(),
+            "versions": dict(self.versions),
+        }
+        if account_name:
+            payload["account_name"] = account_name
+        cur = self.queue.current_fetch_info()
+        if cur is not None:
+            payload["current_fetch"] = cur
+        paused = self.queue.paused_until_str()
+        if paused:
+            payload["paused_until"] = paused
+        return payload
+
+    def error_payload(self, code, message=None):
+        return {
+            "ok": False,
+            "error": {
+                "code": code,
+                "message": ytdata.error_message(code, message),
+            },
+        }
+
+
+def make_handler_class(app):
+    """Bind a G4App instance to a BaseHTTPRequestHandler subclass."""
+
+    class G4Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        server_version = "g4music/2"
+        sys_version = ""
+
+        def log_message(self, fmt, *args):
+            # Never log raw query strings, headers, cookies, or URLs.
+            path_only = urlsplit(getattr(self, "path", "/")).path
+            app.log("%s %s" % (getattr(self, "command", "?"), path_only))
+
+        def _send_bytes(self, status, body, content_type, extra_headers=None):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def _send_api(self, status, payload, fmt="plist", extra_headers=None):
+            body, ctype = serialize_api(payload, fmt=fmt)
+            self._send_bytes(status, body, ctype, extra_headers=extra_headers)
+
+        def _send_api_error(self, code, message=None, status=None,
+                            fmt="plist", extra_headers=None):
+            st = ytdata.error_status(code) if status is None else status
+            self._send_api(
+                st, app.error_payload(code, message),
+                fmt=fmt, extra_headers=extra_headers,
+            )
+
+        def _send_html(self, status, html_text):
+            self._send_bytes(
+                status, html_text.encode("utf-8"),
+                "text/html; charset=utf-8",
+            )
+
+        def _parse_query(self):
+            parts = urlsplit(self.path)
+            qs = parse_qs(parts.query, keep_blank_values=True)
+            return parts.path, qs
+
+        def _q1(self, qs, name, default=""):
+            vals = qs.get(name)
+            if not vals:
+                return default
+            return vals[0]
+
+        def _api_format(self, qs):
+            fmt = self._q1(qs, "format", "plist").lower()
+            if fmt not in ("plist", "json"):
+                return None
+            return fmt
+
+        def _method_not_allowed(self, allowed, is_api, fmt="plist"):
+            extra = {"Allow": ", ".join(allowed)}
+            if is_api:
+                self._send_api_error(
+                    "bad_request", "Method not allowed.",
+                    status=405, fmt=fmt, extra_headers=extra,
+                )
+            else:
+                body = pages.render_error(
+                    "bad_request", "Method not allowed.", title="Method Not Allowed"
+                ).encode("utf-8")
+                self._send_bytes(
+                    405, body, "text/html; charset=utf-8", extra_headers=extra)
+
+        def do_HEAD(self):
+            self.do_GET()
+
+        def do_OPTIONS(self):
+            path, qs = self._parse_query()
+            fmt = self._api_format(qs) or "plist"
+            allowed = ("POST",) if path in ("/api/prepare", "/api/stream") else ("GET",)
+            self._method_not_allowed(allowed, path.startswith("/api/"), fmt)
+
+        def do_PUT(self):
+            path, qs = self._parse_query()
+            fmt = self._api_format(qs) or "plist"
+            allowed = ("POST",) if path in ("/api/prepare", "/api/stream") else ("GET",)
+            self._method_not_allowed(allowed, path.startswith("/api/"), fmt)
+
+        def do_DELETE(self):
+            self.do_PUT()
+
+        def do_PATCH(self):
+            self.do_PUT()
+
+        def send_error(self, code, message=None, explain=None):
+            # Ensure even unsupported HTTP verbs (501) on /api/* return a
+            # valid XML plist / JSON response instead of stdlib HTML.
+            raw_path = getattr(self, "path", "/") or "/"
+            path, qs = urlsplit(raw_path).path, parse_qs(urlsplit(raw_path).query)
+            if path.startswith("/api/"):
+                fmt = self._api_format(qs) or "plist"
+                err_code = "bad_request" if 400 <= code < 500 or code == 501 else "internal"
+                status = 405 if code == 501 else code
+                msg = "Method not allowed." if code == 501 else (message or "Request error.")
+                self._send_api_error(err_code, msg, status=status, fmt=fmt)
+                return
+            self._send_html(
+                405 if code == 501 else code,
+                pages.render_error(
+                    "bad_request" if code == 501 else "internal",
+                    "Method not allowed." if code == 501 else (message or "Error."),
+                    title="Error",
+                ),
+            )
+
+        def _read_post_form(self, fmt):
+            """Read and parse a <=4 KB UTF-8 form body, or send error and return None."""
+            cl_header = self.headers.get("Content-Length")
+            if cl_header is None:
+                self._send_api_error("bad_request", "Content-Length required.",
+                                     fmt=fmt)
+                return None
+            try:
+                length = int(cl_header.strip())
+            except ValueError:
+                self._send_api_error("bad_request", "Invalid Content-Length.",
+                                     fmt=fmt)
+                return None
+            if length < 0:
+                self._send_api_error("bad_request", "Invalid Content-Length.",
+                                     fmt=fmt)
+                return None
+            if length > MAX_BODY_BYTES:
+                self._send_api_error(
+                    "bad_request",
+                    "Request body too large (maximum %d bytes)." % MAX_BODY_BYTES,
+                    status=413, fmt=fmt,
+                )
+                return None
+            raw_body = self.rfile.read(length) if length > 0 else b""
+            try:
+                text_body = raw_body.decode("utf-8", errors="strict")
+            except UnicodeDecodeError:
+                self._send_api_error("bad_request", "Request body must be UTF-8.",
+                                     fmt=fmt)
+                return None
+            return parse_qs(text_body, keep_blank_values=True)
+
+        def do_POST(self):
+            path, qs = self._parse_query()
+            if path not in ("/api/prepare", "/api/stream"):
+                if (path in ("/", "/playlist", "/search", "/play",
+                             "/api/status", "/api/playlists", "/api/playlist",
+                             "/api/search", "/api/track",
+                             "/api/channel", "/api/thumbs")
+                        or path.startswith("/stream/")):
+                    fmt = self._api_format(qs) or "plist"
+                    self._method_not_allowed(("GET",), path.startswith("/api/"), fmt)
+                    return
+                if path.startswith("/api/"):
+                    self._send_api_error("not_available", "Unknown API endpoint.",
+                                         status=404, fmt=self._api_format(qs) or "plist")
+                else:
+                    self._send_html(404, pages.render_error(
+                        "not_available", "Page not found.", title="Not Found"))
+                return
+
+            fmt = self._api_format(qs)
+            if fmt is None:
+                self._send_api_error("bad_request", "Invalid format parameter.")
+                return
+
+            form = self._read_post_form(fmt)
+            if form is None:
+                return
+
+            if path == "/api/stream":
+                self._handle_api_stream(form, qs, fmt)
+                return
+
+            vid = self._q1(form, "id") or self._q1(qs, "id")
+            if not ids.is_video_id(vid):
+                self._send_api_error("bad_request", "Invalid video ID.", fmt=fmt)
+                return
+            kind = self._q1(form, "kind") or self._q1(qs, "kind")
+            if kind:
+                self._send_api_error(
+                    "bad_request",
+                    "Invalid kind parameter.",
+                    fmt=fmt,
+                )
+                return
+            raw_next = self._q1(form, "next") or self._q1(qs, "next")
+            retry = (self._q1(form, "retry") == "1"
+                     or self._q1(qs, "retry") == "1")
+            try:
+                next_ids = ids.parse_next_ids(raw_next)
+            except ids.VideoIdError as exc:
+                self._send_api_error("bad_request", str(exc), fmt=fmt)
+                return
+
+            try:
+                states = app.queue.prepare(vid, next_ids, retry=retry)
+            except ids.VideoIdError as exc:
+                self._send_api_error("bad_request", str(exc), fmt=fmt)
+                return
+            except Exception:
+                app.log("error code=internal route=/api/prepare id=%s" % vid)
+                self._send_api_error("internal", fmt=fmt)
+                return
+
+            self._send_api(200, {"ok": True, "tracks": states}, fmt=fmt)
+
+        def _handle_api_stream(self, form, qs, fmt):
+            if app.video_stream is None:
+                self._send_api_error("internal", fmt=fmt)
+                return
+            vid = self._q1(form, "id") or self._q1(qs, "id")
+            if not ids.is_video_id(vid):
+                self._send_api_error("bad_request", "Invalid video ID.", fmt=fmt)
+                return
+            raw_start = self._q1(form, "start") or self._q1(qs, "start")
+            raw_quality = self._q1(form, "quality") or self._q1(qs, "quality")
+            try:
+                payload = app.video_stream.prepare_stream(
+                    vid, start=raw_start, quality=raw_quality)
+            except ytdata.YtDataError as exc:
+                app.log("error code=%s route=/api/stream id=%s" % (exc.code, vid))
+                self._send_api_error(exc.code, exc.message, fmt=fmt)
+                return
+            except Exception:
+                app.log("error code=internal route=/api/stream id=%s" % vid)
+                self._send_api_error("internal", fmt=fmt)
+                return
+            self._send_api(200, payload, fmt=fmt)
+
+        def _handle_stream(self, path):
+            if self.command != "GET":
+                self._method_not_allowed(("GET",), False)
+                return
+            token = videostream.parse_stream_token(path)
+            if token is None or app.video_stream is None:
+                self._send_bytes(
+                    404, b"Stream not found.\n", "text/plain; charset=utf-8")
+                return
+            try:
+                stream, stdout = app.video_stream.open_stream(token)
+            except Exception:
+                app.log("error code=internal route=/stream")
+                self._send_bytes(
+                    500, b"Could not start stream.\n",
+                    "text/plain; charset=utf-8")
+                return
+            if stream is None:
+                self._send_bytes(
+                    404, b"Stream not found.\n", "text/plain; charset=utf-8")
+                return
+
+            self.close_connection = True
+            try:
+                if hasattr(self.connection, "settimeout"):
+                    self.connection.settimeout(
+                        app.video_stream.write_timeout_seconds)
+            except Exception:
+                pass
+
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "video/x-flv")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                while True:
+                    chunk = stdout.read(32768)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+                pass
+            finally:
+                app.video_stream.release_stream(stream)
+                try:
+                    stdout.close()
+                except Exception:
+                    pass
+
+        def do_GET(self):
+            path, qs = self._parse_query()
+            try:
+                if path in ("/api/prepare", "/api/stream"):
+                    fmt = self._api_format(qs) or "plist"
+                    self._method_not_allowed(("POST",), True, fmt)
+                elif path == "/api/status":
+                    self._handle_api_status(qs)
+                elif path == "/api/playlists":
+                    self._handle_api_playlists(qs)
+                elif path == "/api/playlist":
+                    self._handle_api_playlist(qs)
+                elif path == "/api/search":
+                    self._handle_api_search(qs)
+                elif path == "/api/channel":
+                    self._handle_api_channel(qs)
+                elif path == "/api/thumbs":
+                    self._handle_api_thumbs(qs)
+                elif path == "/api/track":
+                    self._handle_api_track(qs)
+                elif path.startswith("/api/"):
+                    fmt = self._api_format(qs) or "plist"
+                    self._send_api_error("not_available", "Unknown API endpoint.",
+                                         status=404, fmt=fmt)
+                elif path.startswith("/stream/"):
+                    self._handle_stream(path)
+                elif path == "/":
+                    self._handle_home(qs)
+                elif path == "/playlist":
+                    self._handle_playlist_page(qs)
+                elif path == "/search":
+                    self._handle_search_page(qs)
+                elif path == "/play":
+                    self._handle_play_page(qs)
+                elif app.serve_media and path.startswith("/media/"):
+                    self._handle_static_dir(path, "/media/", app.cache.media_dir)
+                else:
+                    self._send_html(404, pages.render_error(
+                        "not_available", "Page not found.", title="Not Found"))
+            except Exception:
+                app.log("error code=internal route=%s" % path)
+                if path.startswith("/api/"):
+                    self._send_api_error("internal",
+                                         fmt=self._api_format(qs) or "plist")
+                else:
+                    self._send_html(500, pages.render_error(
+                        "internal", ytdata.error_message("internal")))
+
+        # --- API handlers ----------------------------------------------------
+
+        def _handle_api_status(self, qs):
+            fmt = self._api_format(qs)
+            if fmt is None:
+                self._send_api_error("bad_request", "Invalid format parameter.")
+                return
+            self._send_api(200, app.status_payload(), fmt=fmt)
+
+        def _handle_api_playlists(self, qs):
+            fmt = self._api_format(qs)
+            if fmt is None:
+                self._send_api_error("bad_request", "Invalid format parameter.")
+                return
+            if getattr(app.data, "allow_signed_out", False):
+                self._send_api(200, {
+                    "ok": True,
+                    "playlists": [],
+                    "signed_out": True,
+                    "message": ytdata.SIGNED_OUT_PLAYLISTS_MESSAGE,
+                }, fmt=fmt)
+                return
+            refresh = self._q1(qs, "refresh") == "1"
+            try:
+                pls = app.data.get_playlists(refresh=refresh)
+            except ytdata.YtDataError as exc:
+                app.log("error code=%s route=/api/playlists" % exc.code)
+                self._send_api_error(exc.code, exc.message, fmt=fmt)
+                return
+            self._send_api(200, {"ok": True, "playlists": pls}, fmt=fmt)
+
+        def _handle_api_playlist(self, qs):
+            fmt = self._api_format(qs)
+            if fmt is None:
+                self._send_api_error("bad_request", "Invalid format parameter.")
+                return
+            pid = self._q1(qs, "id")
+            try:
+                pid = ids.parse_playlist_id(pid)
+            except ids.PlaylistIdError:
+                self._send_api_error("bad_request", "Invalid playlist ID.",
+                                     fmt=fmt)
+                return
+            refresh = self._q1(qs, "refresh") == "1"
+            try:
+                pl = app.data.get_playlist(
+                    pid, refresh=refresh, cached_ids=app.cache.cached_ids())
+            except ytdata.YtDataError as exc:
+                app.log("error code=%s route=/api/playlist id=%s"
+                        % (exc.code, pid))
+                self._send_api_error(exc.code, exc.message, fmt=fmt)
+                return
+            self._send_api(200, {
+                "ok": True,
+                "id": pl["id"],
+                "title": pl["title"],
+                "tracks": pl["tracks"],
+            }, fmt=fmt)
+
+        def _parse_page_param(self, qs, max_pages):
+            raw = self._q1(qs, "page", "")
+            if raw == "":
+                return 1
+            if not raw.isascii() or not raw.isdigit():
+                raise ytdata.YtDataError("bad_request", "Invalid page parameter.")
+            p = int(raw)
+            if p < 1 or p > max_pages:
+                raise ytdata.YtDataError(
+                    "bad_request",
+                    "Page must be between 1 and %d." % max_pages,
+                )
+            return p
+
+        def _handle_api_search(self, qs):
+            fmt = self._api_format(qs)
+            if fmt is None:
+                self._send_api_error("bad_request", "Invalid format parameter.")
+                return
+            raw_q = self._q1(qs, "q")
+            try:
+                q = ids.validate_search_query(raw_q)
+            except ids.SearchQueryError as exc:
+                self._send_api_error("bad_request", str(exc), fmt=fmt)
+                return
+            kind = self._q1(qs, "kind", "songs")
+            if kind in ("youtube", "channels"):
+                if app.video_search is None:
+                    self._send_api_error("internal", fmt=fmt)
+                    return
+                try:
+                    page = self._parse_page_param(
+                        qs, videosearch.MAX_SEARCH_PAGES)
+                    if kind == "youtube":
+                        res = app.video_search.search_videos(q, page=page)
+                    else:
+                        res = app.video_search.search_channels(q, page=page)
+                except ytdata.YtDataError as exc:
+                    app.log("error code=%s route=/api/search kind=%s"
+                            % (exc.code, kind))
+                    self._send_api_error(exc.code, exc.message, fmt=fmt)
+                    return
+                payload = {
+                    "ok": True,
+                    "query": q,
+                    "kind": kind,
+                    "page": res["page"],
+                    "more": bool(res["more"]),
+                }
+                if kind == "youtube":
+                    payload["videos"] = res["videos"]
+                else:
+                    payload["channels"] = res["channels"]
+                self._send_api(200, payload, fmt=fmt)
+                return
+
+            if kind not in ytdata.VALID_SEARCH_KINDS:
+                self._send_api_error(
+                    "bad_request",
+                    "Invalid kind (expected songs, videos, albums, youtube, or channels).",
+                    fmt=fmt,
+                )
+                return
+            try:
+                results = app.data.search(
+                    q, kind=kind, cached_ids=app.cache.cached_ids())
+            except ytdata.YtDataError as exc:
+                app.log("error code=%s route=/api/search" % exc.code)
+                self._send_api_error(exc.code, exc.message, fmt=fmt)
+                return
+            payload = {"ok": True, "query": q, "kind": kind}
+            if kind == "albums":
+                payload["albums"] = results
+            else:
+                payload["tracks"] = results
+            self._send_api(200, payload, fmt=fmt)
+
+        def _handle_api_channel(self, qs):
+            fmt = self._api_format(qs)
+            if fmt is None:
+                self._send_api_error("bad_request", "Invalid format parameter.")
+                return
+            if app.video_search is None:
+                self._send_api_error("internal", fmt=fmt)
+                return
+            raw_id = self._q1(qs, "id")
+            try:
+                cid = ids.parse_channel_id(raw_id)
+            except ids.ChannelIdError:
+                self._send_api_error("bad_request", "Invalid channel ID.",
+                                     fmt=fmt)
+                return
+            try:
+                page = self._parse_page_param(qs, videosearch.MAX_CHANNEL_PAGES)
+                res = app.video_search.get_channel_videos(cid, page=page)
+            except ytdata.YtDataError as exc:
+                app.log("error code=%s route=/api/channel id=%s"
+                        % (exc.code, cid))
+                self._send_api_error(exc.code, exc.message, fmt=fmt)
+                return
+            self._send_api(200, {
+                "ok": True,
+                "id": res["id"],
+                "title": res["title"],
+                "page": res["page"],
+                "videos": res["videos"],
+                "more": bool(res["more"]),
+            }, fmt=fmt)
+
+        def _handle_api_thumbs(self, qs):
+            fmt = self._api_format(qs)
+            if fmt is None:
+                self._send_api_error("bad_request", "Invalid format parameter.")
+                return
+            if app.video_search is None:
+                self._send_api_error("internal", fmt=fmt)
+                return
+            raw_ids = self._q1(qs, "ids")
+            try:
+                id_list = ids.parse_thumb_ids(raw_ids)
+            except ids.VideoIdError as exc:
+                self._send_api_error("bad_request", str(exc), fmt=fmt)
+                return
+            thumbs = app.video_search.fetch_thumbs(id_list)
+            self._send_api(200, {
+                "ok": True,
+                "thumbs": thumbs,
+            }, fmt=fmt)
+
+        def _handle_api_track(self, qs):
+            fmt = self._api_format(qs)
+            if fmt is None:
+                self._send_api_error("bad_request", "Invalid format parameter.")
+                return
+            vid = self._q1(qs, "id")
+            if not ids.is_video_id(vid):
+                self._send_api_error("bad_request", "Invalid video ID.",
+                                     fmt=fmt)
+                return
+            kind = self._q1(qs, "kind")
+            if kind:
+                self._send_api_error(
+                    "bad_request",
+                    "Invalid kind parameter.",
+                    fmt=fmt,
+                )
+                return
+            state = app.queue.get_track_state(vid)
+            if state.get("state") == "error":
+                err = state.get("error") or {}
+                code = err.get("code", "internal")
+                msg = err.get("message") or ytdata.error_message(code)
+                payload = {
+                    "ok": False,
+                    "id": vid,
+                    "state": "error",
+                    "error": {"code": code, "message": msg},
+                }
+                self._send_api(ytdata.error_status(code), payload, fmt=fmt)
+                return
+            payload = dict(state)
+            payload["ok"] = True
+            self._send_api(200, payload, fmt=fmt)
+
+        # --- HTML handlers (Safari 2) ----------------------------------------
+
+        def _handle_home(self, qs):
+            refresh = self._q1(qs, "refresh") == "1"
+            playlists = []
+            error = None
+            try:
+                playlists = app.data.get_playlists(refresh=refresh)
+            except ytdata.YtDataError as exc:
+                app.log("error code=%s route=/" % exc.code)
+                error = {"code": exc.code, "message": exc.message}
+            login_state, account_name = app.data.get_login_info()
+            html_doc = pages.render_home(
+                account_name=account_name,
+                login_state=login_state,
+                playlists=playlists,
+                error=error,
+            )
+            self._send_html(200, html_doc)
+
+        def _handle_playlist_page(self, qs):
+            pid = self._q1(qs, "id")
+            try:
+                pid = ids.parse_playlist_id(pid)
+            except ids.PlaylistIdError:
+                self._send_html(400, pages.render_error(
+                    "bad_request", "Invalid playlist ID.", title="Bad Request"))
+                return
+            page_raw = self._q1(qs, "page", "1")
+            try:
+                page = max(1, int(page_raw))
+            except ValueError:
+                page = 1
+            refresh = self._q1(qs, "refresh") == "1"
+            try:
+                pl = app.data.get_playlist(
+                    pid, refresh=refresh, cached_ids=app.cache.cached_ids())
+            except ytdata.YtDataError as exc:
+                app.log("error code=%s route=/playlist id=%s" % (exc.code, pid))
+                self._send_html(exc.http_status, pages.render_error(
+                    exc.code, exc.message, title="Playlist Error"))
+                return
+            _, account_name = app.data.get_login_info()
+            self._send_html(200, pages.render_playlist(
+                pl, page=page, per_page=100, account_name=account_name))
+
+        def _handle_search_page(self, qs):
+            raw_q = self._q1(qs, "q")
+            kind = self._q1(qs, "kind", "songs")
+            _, account_name = app.data.get_login_info()
+            if kind not in ytdata.VALID_SEARCH_KINDS:
+                self._send_html(400, pages.render_search(
+                    "", "songs", [], account_name=account_name,
+                    error={"code": "bad_request",
+                           "message": "Invalid search kind."},
+                ))
+                return
+            try:
+                q = ids.validate_search_query(raw_q)
+            except ids.SearchQueryError as exc:
+                self._send_html(400, pages.render_search(
+                    "", kind, [], account_name=account_name,
+                    error={"code": "bad_request", "message": str(exc)},
+                ))
+                return
+            try:
+                results = app.data.search(
+                    q, kind=kind, cached_ids=app.cache.cached_ids())
+            except ytdata.YtDataError as exc:
+                app.log("error code=%s route=/search" % exc.code)
+                self._send_html(exc.http_status, pages.render_search(
+                    q, kind, [], account_name=account_name,
+                    error={"code": exc.code, "message": exc.message},
+                ))
+                return
+            self._send_html(200, pages.render_search(
+                q, kind, results, account_name=account_name))
+
+        def _handle_play_page(self, qs):
+            vid = self._q1(qs, "id")
+            if not ids.is_video_id(vid):
+                self._send_html(400, pages.render_error(
+                    "bad_request", "Invalid video ID.", title="Bad Request"))
+                return
+
+            pl_id = self._q1(qs, "pl")
+            pos_raw = self._q1(qs, "pos")
+            raw_next = self._q1(qs, "next")
+
+            prev_url = None
+            next_url = None
+            back_url = "/"
+            back_label = "Home"
+            meta = None
+            next_ids = []
+
+            if pl_id:
+                try:
+                    pl_id = ids.parse_playlist_id(pl_id)
+                except ids.PlaylistIdError:
+                    self._send_html(400, pages.render_error(
+                        "bad_request", "Invalid playlist ID.",
+                        title="Bad Request"))
+                    return
+                pl = app.data.get_cached_playlist(pl_id)
+                if pl is None:
+                    try:
+                        pl = app.data.get_playlist(
+                            pl_id, cached_ids=app.cache.cached_ids())
+                    except ytdata.YtDataError:
+                        pl = None
+                if pl is not None:
+                    back_url = "/playlist?" + urlencode({"id": pl_id})
+                    back_label = pl.get("title") or "Playlist"
+                    tracks = pl.get("tracks") or []
+                    idx = None
+                    if pos_raw and pos_raw.isascii() and pos_raw.isdigit():
+                        try:
+                            cand = int(pos_raw)
+                        except ValueError:
+                            cand = -1
+                        if 0 <= cand < len(tracks) and tracks[cand]["id"] == vid:
+                            idx = cand
+                    if idx is None:
+                        for i, t in enumerate(tracks):
+                            if t["id"] == vid:
+                                idx = i
+                                break
+                    if idx is not None:
+                        meta = tracks[idx]
+                        # Previous playable track
+                        for p in range(idx - 1, -1, -1):
+                            if tracks[p].get("playable", True):
+                                prev_url = "/play?" + urlencode({
+                                    "id": tracks[p]["id"],
+                                    "pl": pl_id,
+                                    "pos": str(p),
+                                })
+                                break
+                        # Next playable tracks for auto-advance and prefetch
+                        for n in range(idx + 1, len(tracks)):
+                            if tracks[n].get("playable", True):
+                                if next_url is None:
+                                    next_url = "/play?" + urlencode({
+                                        "id": tracks[n]["id"],
+                                        "pl": pl_id,
+                                        "pos": str(n),
+                                    })
+                                next_ids.append(tracks[n]["id"])
+                                if len(next_ids) >= max(1, app.config.prefetch):
+                                    break
+            elif raw_next:
+                try:
+                    next_ids = ids.parse_next_ids(raw_next)
+                except ids.VideoIdError as exc:
+                    self._send_html(400, pages.render_error(
+                        "bad_request", str(exc), title="Bad Request"))
+                    return
+                if next_ids:
+                    params = {"id": next_ids[0]}
+                    if len(next_ids) > 1:
+                        params["next"] = ",".join(next_ids[1:])
+                    next_url = "/play?" + urlencode(params)
+
+            retry = self._q1(qs, "retry") == "1"
+            states = app.queue.prepare(vid, next_ids, retry=retry)
+            track_state = states[0] if states else app.queue.get_track_state(vid)
+            retry_params = {"id": vid, "retry": "1"}
+            if pl_id:
+                retry_params["pl"] = pl_id
+                if pos_raw and pos_raw.isascii() and pos_raw.isdigit():
+                    retry_params["pos"] = pos_raw
+            elif next_ids:
+                retry_params["next"] = ",".join(next_ids)
+            retry_url = "/play?" + urlencode(retry_params)
+            _, account_name = app.data.get_login_info()
+            html_doc = pages.render_player(
+                track_state,
+                meta=meta,
+                prev_url=prev_url,
+                next_url=next_url,
+                retry_url=retry_url,
+                back_url=back_url,
+                back_label=back_label,
+                account_name=account_name,
+            )
+            self._send_html(200, html_doc)
+
+        # --- dev-only static media/video serving (stages 1 & 2) --------------
+
+        def _handle_static_dir(self, path, prefix, root_dir):
+            rel = path[len(prefix):]
+            if not rel or "/" in rel or "\\" in rel or ".." in rel:
+                self._send_bytes(404, b"Not found\n", "text/plain; charset=utf-8")
+                return
+            full = os.path.join(root_dir, rel)
+            if not os.path.isfile(full) or os.path.islink(full):
+                self._send_bytes(404, b"Not found\n", "text/plain; charset=utf-8")
+                return
+            _, ext = os.path.splitext(rel)
+            ctype = (_MEDIA_MIME.get(ext.lower())
+                     or mimetypes.guess_type(rel)[0]
+                     or "application/octet-stream")
+            with open(full, "rb") as f:
+                data = f.read()
+            total = len(data)
+            range_hdr = self.headers.get("Range")
+            if range_hdr and range_hdr.startswith("bytes=") and total > 0:
+                spec = range_hdr[len("bytes="):].split(",", 1)[0].strip()
+                if "-" in spec:
+                    start_s, end_s = spec.split("-", 1)
+                    try:
+                        start = int(start_s) if start_s else 0
+                        end = int(end_s) if end_s else (total - 1)
+                    except ValueError:
+                        start, end = -1, -1
+                    if 0 <= start <= end < total:
+                        chunk = data[start:end + 1]
+                        self._send_bytes(
+                            206, chunk, ctype,
+                            extra_headers={
+                                "Accept-Ranges": "bytes",
+                                "Content-Range": "bytes %d-%d/%d" % (
+                                    start, end, total),
+                            },
+                        )
+                        return
+            self._send_bytes(
+                200, data, ctype,
+                extra_headers={"Accept-Ranges": "bytes"},
+            )
+
+    return G4Handler
+
+
+def make_server(app, host=None, port=None):
+    bind_host = app.config.bind_host if host is None else host
+    bind_port = app.config.bind_port if port is None else int(port)
+    handler_cls = make_handler_class(app)
+    httpd = ThreadingHTTPServer((bind_host, bind_port), handler_cls)
+    httpd.daemon_threads = True
+    return httpd
+
+
+def build_app(cfg=None, allow_signed_out=False, serve_media=False):
+    cfg = cfg or config_mod.load_config(layout.CONFIG_FILE)
+    signed_out = bool(allow_signed_out or cfg.signed_out)
+    os.makedirs(layout.MEDIA_DIR, exist_ok=True)
+    os.makedirs(layout.WORK_DIR, exist_ok=True)
+    # Clean any stale cookie copies left behind by a previously SIGKILLed fetch.
+    cookies_mod.cleanup_stale_copies(layout.WORK_DIR, force=False)
+    cache_mgr = cache_mod.CacheManager(
+        media_dir=layout.MEDIA_DIR,
+        limit_bytes=cfg.cache_limit_bytes,
+        min_free_bytes=cfg.min_free_bytes,
+    )
+    data_svc = ytdata.YtDataService(
+        cookie_path=layout.COOKIE_FILE,
+        brand_account=cfg.brand_account,
+        ttl_seconds=cfg.metadata_ttl_seconds,
+        allow_signed_out=signed_out,
+    )
+    queue = fetchqueue.FetchQueue(
+        cache=cache_mgr,
+        config=cfg,
+        runner=fetchqueue.SubprocessFetchRunner(
+            allow_signed_out=signed_out, wait_lock=True),
+        login_checker=data_svc.check_login,
+        is_login_blocked=data_svc.is_login_blocked,
+        mark_login_required=data_svc.mark_login_required,
+        cookie_token_fn=data_svc._current_token,
+        state_path=os.path.join(layout.WORK_DIR, "queue-state.json"),
+        allow_signed_out=signed_out,
+        on_log=_log,
+    )
+    video_search = videosearch.VideoSearchService(
+        timeout_seconds=cfg.video_search_timeout_seconds,
+        ttl_seconds=cfg.video_search_ttl_seconds,
+        max_duration=cfg.video_max_duration_seconds,
+    )
+    video_stream = videostream.VideoStreamService(
+        config=cfg,
+        state_path=os.path.join(layout.WORK_DIR, "stream-state.json"),
+        lock_path=os.path.join(layout.WORK_DIR, "fetch.lock"),
+        on_log=_log,
+    )
+
+    def _pause_both():
+        queue.trigger_pause()
+        video_stream.trigger_pause()
+
+    def _any_paused_until():
+        p1 = queue.paused_until_wall()
+        p2 = video_stream.paused_until_wall()
+        if p1 is not None and p2 is not None:
+            return max(p1, p2)
+        return p1 if p1 is not None else p2
+
+    queue._on_rate_limited = video_stream.trigger_pause
+    video_stream._on_rate_limited = queue.trigger_pause
+    video_stream._pause_check = _any_paused_until
+    data_svc._on_rate_limited = _pause_both
+    data_svc._pause_check = _any_paused_until
+    video_search._on_rate_limited = _pause_both
+    video_search._pause_check = _any_paused_until
+
+    return G4App(
+        cfg, data_svc, cache_mgr, queue,
+        serve_media=serve_media,
+        video_search=video_search,
+        video_stream=video_stream,
+    )
+
+
+def main(argv):
+    args = argv[1:]
+    allow_signed_out = False
+    no_reexec = False
+    config_path = layout.CONFIG_FILE
+    host = None
+    port = None
+
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--allow-signed-out":
+            allow_signed_out = True
+            i += 1
+        elif a == "--no-reexec":
+            no_reexec = True
+            i += 1
+        elif a == "--config" and i + 1 < len(args):
+            config_path = args[i + 1]
+            i += 2
+        elif a == "--host" and i + 1 < len(args):
+            host = args[i + 1]
+            i += 2
+        elif a == "--port" and i + 1 < len(args):
+            port = int(args[i + 1])
+            i += 2
+        else:
+            print("usage: g4-server [--config FILE] [--host HOST] "
+                  "[--port PORT] [--allow-signed-out]", file=sys.stderr)
+            return 2
+
+    if not no_reexec:
+        try:
+            execenv.ensure(
+                layout.VENV_PYTHON,
+                lambda: importlib.util.find_spec("ytmusicapi") is not None,
+                os.path.abspath(__file__))
+        except execenv.ExecEnvError as exc:
+            _log(str(exc))
+            return 1
+
+    try:
+        cfg = config_mod.load_config(config_path)
+    except config_mod.ConfigError as exc:
+        _log("config error: %s" % exc)
+        return 1
+
+    app = build_app(cfg=cfg, allow_signed_out=allow_signed_out,
+                    serve_media=False)
+    httpd = make_server(app, host=host, port=port)
+    app.queue.start()
+
+    def _shutdown(signum, frame):
+        raise KeyboardInterrupt()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+
+    bind_host, bind_port = httpd.server_address[:2]
+    _log("listening on %s:%d (signed_out=%s, brand_account=%s, cache_limit=%dMB, prefetch=%d)"
+         % (bind_host, bind_port, "yes" if (allow_signed_out or cfg.signed_out) else "no",
+            cfg.brand_account or "default",
+            cfg.cache_limit_mb, cfg.prefetch))
+    try:
+        httpd.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        _log("shutting down")
+    finally:
+        httpd.server_close()
+        app.queue.stop()
+        if app.video_stream is not None:
+            app.video_stream.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

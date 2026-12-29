@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Felix
+"""One-command YouTube login helper for g4-music (macOS and Linux).
+
+Usage:
+    tools/login user@pi-address
+
+Starts Firefox with a fresh temporary profile (mode 0700) at
+https://www.youtube.com, waits for you to sign in and quit that Firefox
+window, extracts only youtube.com cookies from its cookies.sqlite (including
+WAL changes), streams them over SSH stdin to ~/cookies.txt on the Pi with
+umask 077 (no local cookie file, nothing in argv, never printed), and always
+deletes the temporary profile.
+"""
+
+import argparse
+import os
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+
+_TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
+_PI_LIB = os.path.normpath(os.path.join(_TOOLS_DIR, "..", "pi", "lib"))
+if _PI_LIB not in sys.path:
+    sys.path.insert(0, _PI_LIB)
+
+import cookies  # noqa: E402
+
+YOUTUBE_URL = "https://www.youtube.com"
+INSTALLER_PATH = "/opt/g4music/bin/g4-install-cookies"
+SETUP_WAITING_MARKER = "$HOME/.g4-setup-login-waiting"
+
+_TARGET_RE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9._:\[\]-]+$")
+
+_MACOS_FIREFOX_CANDIDATES = (
+    "/Applications/Firefox.app/Contents/MacOS/firefox",
+    os.path.expanduser("~/Applications/Firefox.app/Contents/MacOS/firefox"),
+)
+
+_REMOTE_UPLOAD_SCRIPT = """umask 077
+tmp="$HOME/cookies.txt.tmp.$$"
+trap 'rm -f "$tmp"' EXIT
+cat > "$tmp" || exit 1
+mv -f "$tmp" "$HOME/cookies.txt" || exit 1
+trap - EXIT
+if [ -x /opt/g4music/bin/g4-install-cookies ]; then
+  printf 'HAS_INSTALLER=1\\n'
+else
+  printf 'HAS_INSTALLER=0\\n'
+fi
+waiting=0
+if [ -f "$HOME/.g4-setup-login-waiting" ]; then
+  pid=$(cat "$HOME/.g4-setup-login-waiting" 2>/dev/null || true)
+  case "$pid" in
+    *[!0-9]*|'') ;;
+    *) kill -0 "$pid" 2>/dev/null && waiting=1 ;;
+  esac
+fi
+printf 'SETUP_WAITING=%d\\n' "$waiting"
+"""
+
+_REMOTE_INSTALL_CMD = (
+    'sudo /opt/g4music/bin/g4-install-cookies "$HOME/cookies.txt"'
+)
+
+
+class LoginError(Exception):
+    """Expected user-facing failure (never includes cookie values)."""
+
+
+def validate_target(target):
+    """Require a safe user@host SSH destination (no options or whitespace)."""
+    if not target or not _TARGET_RE.match(target) or target.startswith("-"):
+        raise LoginError(
+            "expected destination as user@pi-address (got %r)" % (target,)
+        )
+    return target
+
+
+def find_firefox(macos_candidates=None):
+    """Locate the Firefox executable on PATH or in standard macOS app bundles."""
+    on_path = shutil.which("firefox")
+    if on_path:
+        return on_path
+    if sys.platform == "darwin":
+        candidates = (
+            _MACOS_FIREFOX_CANDIDATES
+            if macos_candidates is None
+            else macos_candidates
+        )
+        for path in candidates:
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
+    esr = shutil.which("firefox-esr")
+    if esr:
+        return esr
+    raise LoginError(
+        "Firefox was not found (checked PATH and macOS Applications). "
+        "Install Firefox, or follow the manual export steps in docs/login.md."
+    )
+
+
+def create_temp_profile():
+    """Create a fresh empty Firefox profile directory with mode 0700."""
+    profile_dir = tempfile.mkdtemp(prefix="g4-login-profile-")
+    os.chmod(profile_dir, 0o700)
+    return profile_dir
+
+
+def stop_process(proc):
+    """Ensure a still-running Firefox subprocess exits before cleanup."""
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+    except OSError:
+        return
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=3)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def read_firefox_cookies(profile_dir):
+    """Read moz_cookies from profile_dir/cookies.sqlite (handling WAL).
+
+    Returns (kept_youtube_cookies, dropped_count).
+    Raises LoginError if cookies.sqlite is missing, unreadable, contains no
+    youtube.com cookies, or lacks __Secure-3PAPISID.
+    """
+    db_path = os.path.join(profile_dir, "cookies.sqlite")
+    if not os.path.isfile(db_path):
+        raise LoginError(
+            "no cookies.sqlite found in the temporary Firefox profile. "
+            "Make sure Firefox opened https://www.youtube.com and you signed "
+            "in before quitting it."
+        )
+
+    conn = None
+    try:
+        # Open normally (read-write on our own temp profile) so SQLite replays
+        # any uncheckpointed cookies.sqlite-wal entries automatically.
+        conn = sqlite3.connect(db_path)
+        cols = {
+            row[1]
+            for row in conn.execute("PRAGMA table_info(moz_cookies)").fetchall()
+        }
+        if not {"host", "path", "isSecure", "expiry", "name", "value"}.issubset(
+            cols
+        ):
+            raise LoginError(
+                "cookies.sqlite does not have the expected Firefox moz_cookies schema."
+            )
+        http_only_expr = "isHttpOnly" if "isHttpOnly" in cols else "0"
+        rows = conn.execute(
+            "SELECT host, path, isSecure, expiry, name, value, %s "
+            "FROM moz_cookies" % http_only_expr
+        ).fetchall()
+    except sqlite3.Error as exc:
+        raise LoginError(
+            "could not read cookies.sqlite: %s" % exc.__class__.__name__
+        )
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    all_cookies = []
+    for host, path, is_secure, expiry, name, value, is_http_only in rows:
+        if not host or not name:
+            continue
+        host_s = str(host)
+        path_s = str(path or "/")
+        name_s = str(name)
+        val_s = "" if value is None else str(value)
+        if any(
+            ch in field
+            for field in (host_s, path_s, name_s, val_s)
+            for ch in ("\t", "\r", "\n")
+        ):
+            continue
+        try:
+            exp_int = int(expiry) if expiry is not None else 0
+        except (TypeError, ValueError):
+            exp_int = 0
+        if exp_int < 0:
+            exp_int = 0
+        all_cookies.append(
+            cookies.Cookie(
+                domain=host_s,
+                include_subdomains=host_s.startswith("."),
+                path=path_s,
+                secure=bool(is_secure),
+                expires=str(exp_int),
+                name=name_s,
+                value=val_s,
+                http_only=bool(is_http_only),
+            )
+        )
+
+    kept = cookies.filter_youtube(all_cookies)
+    dropped = len(all_cookies) - len(kept)
+    if not kept:
+        raise LoginError(
+            "no youtube.com cookies found. Sign in at %s before quitting "
+            "that Firefox window." % YOUTUBE_URL
+        )
+    if not cookies.has_apisid(kept):
+        raise LoginError(
+            "you do not appear to be signed in to YouTube (%s cookie is "
+            "missing). Sign in at %s (and select your channel if needed), "
+            "then quit that Firefox window without signing out."
+            % (cookies.APISID_COOKIE, YOUTUBE_URL)
+        )
+    return kept, dropped
+
+
+def upload_cookies_via_ssh(target, payload_bytes, ssh_bin="ssh"):
+    """Stream Netscape cookies.txt over ssh stdin to ~/cookies.txt (umask 077).
+
+    Returns (has_installer, setup_waiting).
+    """
+    try:
+        res = subprocess.run(
+            [ssh_bin, "--", target, _REMOTE_UPLOAD_SCRIPT],
+            input=payload_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except OSError as exc:
+        raise LoginError("could not run %s: %s" % (ssh_bin, exc))
+
+    if res.returncode != 0:
+        err_tail = res.stderr.decode("utf-8", errors="replace").strip()
+        msg = "ssh upload to %s failed (exit %d)" % (target, res.returncode)
+        if err_tail:
+            msg += ": " + err_tail.splitlines()[-1]
+        raise LoginError(msg)
+
+    has_installer = False
+    setup_waiting = False
+    for line in res.stdout.decode("utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if line == "HAS_INSTALLER=1":
+            has_installer = True
+        elif line == "SETUP_WAITING=1":
+            setup_waiting = True
+    return has_installer, setup_waiting
+
+
+def prompt_run_installer(input_stream=None, output_stream=None):
+    """Ask the user whether to run g4-install-cookies now. Defaults to yes."""
+    inp = sys.stdin if input_stream is None else input_stream
+    out = sys.stdout if output_stream is None else output_stream
+    out.write(
+        "Install cookies on the Pi now with sudo %s? [Y/n]: " % INSTALLER_PATH
+    )
+    out.flush()
+    line = inp.readline()
+    if line == "":
+        return False
+    ans = line.strip().lower()
+    return ans in ("", "y", "yes")
+
+
+def run_remote_installer(target, ssh_bin="ssh"):
+    """Invoke g4-install-cookies interactively on the Pi with ssh -t ... sudo."""
+    try:
+        res = subprocess.run(
+            [ssh_bin, "-t", "--", target, _REMOTE_INSTALL_CMD]
+        )
+    except OSError as exc:
+        raise LoginError("could not run %s: %s" % (ssh_bin, exc))
+    if res.returncode != 0:
+        raise LoginError(
+            "g4-install-cookies on %s failed (exit %d)"
+            % (target, res.returncode)
+        )
+
+
+def run_login(target, ssh_bin="ssh", input_stream=None, output_stream=None):
+    """Full one-command login workflow."""
+    out = sys.stdout if output_stream is None else output_stream
+    validate_target(target)
+    firefox_bin = find_firefox()
+
+    profile_dir = create_temp_profile()
+    proc = None
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+    def _on_sigterm(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
+    try:
+        out.write(
+            "Starting Firefox with a temporary profile at %s\n" % YOUTUBE_URL
+        )
+        out.write(
+            "1. Sign in to YouTube (and switch to your brand account/channel "
+            "if needed).\n"
+        )
+        out.write(
+            "2. Quit that Firefox window completely (Cmd-Q / Ctrl-Q) without "
+            "signing out.\n"
+        )
+        out.write("Waiting for Firefox to exit...\n")
+        out.flush()
+
+        try:
+            proc = subprocess.Popen(
+                [firefox_bin, "--no-remote", "--profile", profile_dir,
+                 YOUTUBE_URL],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            raise LoginError("could not start Firefox (%s): %s" % (firefox_bin, exc))
+
+        rc = proc.wait()
+        if rc != 0:
+            out.write(
+                "Note: Firefox exited with status %d; checking cookies anyway.\n"
+                % rc
+            )
+            out.flush()
+
+        kept, dropped = read_firefox_cookies(profile_dir)
+        out.write(
+            "Extracted %d youtube.com cookie(s) (dropped %d from other "
+            "domains).\n" % (len(kept), dropped)
+        )
+        out.flush()
+
+        payload = cookies.render(kept).encode("utf-8")
+        # Clear in-memory Cookie references as soon as rendered.
+        kept = []
+
+        out.write("Sending cookies over SSH to %s:~/cookies.txt...\n" % target)
+        out.flush()
+        has_installer, setup_waiting = upload_cookies_via_ssh(
+            target, payload, ssh_bin=ssh_bin
+        )
+        payload = b""
+    finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        stop_process(proc)
+        shutil.rmtree(profile_dir, ignore_errors=True)
+
+    out.write("Uploaded ~/cookies.txt on %s (mode 0600).\n" % target)
+    if setup_waiting:
+        out.write(
+            "A setup.sh login step is waiting on the Pi — switch back to that "
+            "terminal and press Enter to finish installing and checking your "
+            "library.\n"
+        )
+        out.flush()
+        return 0
+
+    if has_installer:
+        if prompt_run_installer(input_stream=input_stream, output_stream=out):
+            run_remote_installer(target, ssh_bin=ssh_bin)
+            out.write(
+                "Cookies installed on %s (and ~/cookies.txt removed).\n"
+                % target
+            )
+            out.write(
+                "If you are enabling login for the first time or use a brand "
+                "account, run ./setup.sh login on the Pi to verify your "
+                "library.\n"
+            )
+        else:
+            out.write(
+                "Skipped installing now. On the Pi, run ./setup.sh login "
+                "(or sudo %s ~/cookies.txt).\n" % INSTALLER_PATH
+            )
+    else:
+        out.write(
+            "%s is not installed on the Pi yet. Run ./setup.sh (or "
+            "./setup.sh login) on the Pi to install the cookies.\n"
+            % INSTALLER_PATH
+        )
+    out.flush()
+    return 0
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(
+        prog="tools/login",
+        description=(
+            "Sign in to YouTube in a temporary Firefox profile and send "
+            "youtube.com cookies over SSH to ~/cookies.txt on the Pi."
+        ),
+    )
+    parser.add_argument(
+        "target",
+        metavar="user@pi-address",
+        help="SSH destination on the Raspberry Pi (e.g. pi@raspberrypi.local)",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    try:
+        return run_login(args.target)
+    except KeyboardInterrupt:
+        print("\ntools/login: cancelled; temporary profile deleted.",
+              file=sys.stderr)
+        return 130
+    except LoginError as exc:
+        print("tools/login: %s" % exc, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

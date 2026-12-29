@@ -1,0 +1,315 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Felix
+"""g4-verify: read-only check of the Pi's state.
+
+Run on the Pi as root:
+
+    sudo /opt/g4music/bin/g4-verify
+
+Checks network isolation, services, cache rules, cookie permissions, and
+repackaged media files.  Never prints cookies, searches, titles, account
+names, or web access logs.
+"""
+
+import os
+import pwd
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+_LIB = os.path.normpath(os.path.join(HERE, "..", "lib"))
+if _LIB not in sys.path:
+    sys.path.insert(0, _LIB)
+
+import cache as cache_mod  # noqa: E402
+import config as config_mod  # noqa: E402
+import layout  # noqa: E402
+import mp4check  # noqa: E402
+
+
+def report(label, text, ok, detail=""):
+    print("%s  %-6s  %s%s" % ("PASS" if ok else "FAIL", label, text,
+                              ("; " + detail) if detail else ""))
+    return ok
+
+
+def report_skip(label, text):
+    """A check that cannot run yet.  Not a pass, not a failure."""
+    print("SKIP  %-6s  %s" % (label, text))
+    return True
+
+
+def report_note(label, text, detail=""):
+    """Informational note.  Never fails overall verification."""
+    print("NOTE  %-6s  %s%s" % (label, text,
+                                ("; " + detail) if detail else ""))
+    return True
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, **kw)
+
+
+def read_sysctl(name):
+    try:
+        with open("/proc/sys/" + name.replace(".", "/"), "r") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+# --- checks ------------------------------------------------------------------
+
+def check_media_files(all_ok):
+    """Every published m4a has moov before mdat and no moof."""
+    files = sorted(f for f in os.listdir(layout.MEDIA_DIR)
+                   if f.endswith(".m4a")) if os.path.isdir(layout.MEDIA_DIR) else []
+    if not files:
+        return report_skip("MEDIA", "no cached tracks yet")
+    bad = []
+    for name in files:
+        try:
+            result = mp4check.check_file(os.path.join(layout.MEDIA_DIR, name))
+            if not result.ok:
+                bad.append("%s: %s" % (name, "; ".join(result.problems)))
+        except mp4check.Mp4Error as exc:
+            bad.append("%s: %s" % (name, exc))
+    return report("MEDIA", "%d cached m4a file(s) checked for Fast Start "
+                           "and no moof" % len(files), not bad, "; ".join(bad))
+
+
+def check_range_support(all_ok):
+    """Range request (bytes 0-99) on a cached file returns 206 and 100 bytes."""
+    if not os.path.isdir(layout.MEDIA_DIR):
+        return report("RANGE", "no media directory", False)
+    m4a = sorted(f for f in os.listdir(layout.MEDIA_DIR) if f.endswith(".m4a"))
+    if not m4a:
+        return report_skip("RANGE", "no cached tracks yet")
+    addr_proc = run(["ip", "-4", "-o", "addr", "show", "dev", "eth0"])
+    if ("inet %s/" % layout.SERVER_ADDR) not in (addr_proc.stdout or ""):
+        return report_skip(
+            "RANGE",
+            "eth0 has no %s address yet (cable unplugged)" % layout.SERVER_ADDR,
+        )
+    url = "%s/%s" % (layout.MEDIA_URL_BASE, m4a[0])
+    fd, tmp = tempfile.mkstemp(prefix="g4-verify-range-")
+    os.close(fd)
+    try:
+        proc = run(["curl", "-s", "-r", "0-99", "-o", tmp,
+                    "-w", "%{http_code}", url])
+        size = os.path.getsize(tmp) if os.path.exists(tmp) else 0
+        ok = proc.stdout.strip() == "206" and size == 100
+        return report("RANGE", "range request on %s" % m4a[0], ok,
+                      "status %r, %d bytes" % (proc.stdout.strip(), size))
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def check_forwarding(all_ok):
+    """No forwarding, no NAT, forward policy drop, eth0 clean."""
+    ok = True
+    v4 = read_sysctl("net.ipv4.ip_forward")
+    ok &= report("ISOL", "net.ipv4.ip_forward = 0", v4 == "0", "is %r" % v4)
+    v6 = read_sysctl("net.ipv6.conf.all.forwarding")
+    ok &= report("ISOL", "net.ipv6.conf.all.forwarding = 0", v6 == "0",
+                 "is %r" % v6)
+    proc = run(["nft", "list", "ruleset"])
+    ruleset = proc.stdout or ""
+    ok &= report("ISOL", "no NAT rules (no masquerade/snat/dnat)",
+                 not re.search(r"masquerade|snat|dnat", ruleset, re.I))
+    ok &= report("ISOL", "forward chain policy is drop",
+                 "hook forward" in ruleset and
+                 bool(re.search(r"hook forward[^}]*policy drop", ruleset)))
+    proc = run(["ip", "-6", "-o", "addr", "show", "dev", "eth0"])
+    addrs = [line for line in (proc.stdout or "").splitlines()
+             if "scope global" in line or "scope link" in line]
+    ok &= report("ISOL", "eth0 has no IPv6 address", not addrs,
+                 "; ".join(addrs))
+    proc = run(["ip", "route", "show", "default"])
+    default_routes = (proc.stdout or "").strip()
+    ok &= report("ISOL", "no default route through eth0",
+                 "dev eth0" not in default_routes, default_routes or "none")
+    return ok
+
+
+def check_cookie_file(all_ok):
+    """Cookie file owner, modes, and that nginx and SSH user cannot read it."""
+    path = layout.COOKIE_FILE
+    if not os.path.isfile(path):
+        return report_skip("COOK", "no cookie file installed (signed-out mode)")
+    st = os.stat(path)
+    try:
+        owner = pwd.getpwuid(st.st_uid).pw_name
+    except KeyError:
+        owner = str(st.st_uid)
+    ok = report("COOK", "cookie file owner is g4music, mode 0600",
+                owner == layout.SERVICE_USER and stat.S_IMODE(st.st_mode) == 0o600,
+                "owner %s mode %04o" % (owner, stat.S_IMODE(st.st_mode)))
+    dst = os.stat(layout.SECRETS_DIR)
+    try:
+        downer = pwd.getpwuid(dst.st_uid).pw_name
+    except KeyError:
+        downer = str(dst.st_uid)
+    ok &= report("COOK", "secrets directory owner g4music, mode 0700",
+                 downer == layout.SERVICE_USER and
+                 stat.S_IMODE(dst.st_mode) == 0o700,
+                 "owner %s mode %04o" % (downer, stat.S_IMODE(dst.st_mode)))
+    check_users = ["www-data"]
+    sudo_user = os.environ.get("SUDO_USER")
+    if sudo_user and sudo_user not in ("root", layout.SERVICE_USER, "www-data"):
+        check_users.append(sudo_user)
+    for user in check_users:
+        proc = run(["runuser", "-u", user, "--", "test", "-r", path])
+        ok &= report("COOK", "%s cannot read the cookie file" % user,
+                     proc.returncode != 0)
+    return ok
+
+
+def check_services(all_ok):
+    """nginx is running, the firewall is loaded, and cable rules are present."""
+    proc = run(["systemctl", "is-active", "nginx"])
+    ok = report("SVC", "nginx service is active",
+                proc.stdout.strip() == "active",
+                proc.stdout.strip())
+    proc = run(["nft", "list", "table", "inet", "g4"])
+    ok &= report("FW", "firewall table inet g4 is loaded",
+                 proc.returncode == 0,
+                 "not loaded" if proc.returncode else "")
+    if proc.returncode == 0:
+        table = proc.stdout
+        ok &= report("FW", "input chain policy is drop",
+                     "type filter hook input priority filter; policy drop;"
+                     in table)
+        ok &= report("FW", "iMac rule: port 8080 accepted from 10.77.0.2",
+                     "ip saddr 10.77.0.2 ip daddr 10.77.0.1 tcp dport 8080 "
+                     "accept" in table)
+        ok &= report("FW", "iMac rule: ping accepted from 10.77.0.2",
+                     "ip saddr 10.77.0.2 ip daddr 10.77.0.1 icmp type "
+                     "echo-request accept" in table)
+    return ok
+
+
+def check_rpi_connect(all_ok):
+    """Informational note if Raspberry Pi Connect is running (second access path)."""
+    names = ["rpi-connect", "rpi-connectd"]
+    proc = run(["pgrep", "-l", "-x"] + names)
+    hits = [line.strip() for line in (proc.stdout or "").splitlines()
+            if line.strip()]
+    if hits:
+        report_note(
+            "NOTE",
+            "Raspberry Pi Connect is running (a second remote access path "
+            "exists outside SSH)",
+            "; ".join(hits[:3]),
+        )
+    return True
+
+
+def parse_listen_addrs(ss_output, port):
+    """Extract local bind addresses listening on TCP `port` from `ss -tln`."""
+    suffix = ":%d" % int(port)
+    addrs = []
+    for raw in (ss_output or "").splitlines():
+        parts = raw.split()
+        if len(parts) < 4:
+            continue
+        if parts[0] != "LISTEN":
+            continue
+        local = parts[3]
+        if local.endswith(suffix):
+            addrs.append(local[:-len(suffix)])
+    return addrs
+
+
+def check_server_service(all_ok):
+    """g4-server is active and runs as g4music."""
+    proc = run(["systemctl", "is-active", "g4-server"])
+    active = proc.stdout.strip() == "active"
+    ok = report("SVC", "g4-server service is active", active,
+                proc.stdout.strip())
+    if not active:
+        return ok
+    pid_proc = run(["systemctl", "show", "-p", "MainPID", "--value",
+                    "g4-server"])
+    pid = (pid_proc.stdout or "").strip()
+    if not pid.isdigit() or int(pid) <= 0:
+        return ok & report("SVC", "g4-server runs as g4music", False,
+                           "no MainPID (%r)" % pid)
+    ps_proc = run(["ps", "-o", "user=", "-p", pid])
+    owner = (ps_proc.stdout or "").strip()
+    ok &= report("SVC", "g4-server runs as g4music",
+                 owner == layout.SERVICE_USER,
+                 "user=%r pid=%s" % (owner, pid))
+    return ok
+
+
+def check_server_listen(all_ok):
+    """Port 8081 listens ONLY on 127.0.0.1."""
+    proc = run(["ss", "-tln"])
+    if proc.returncode != 0:
+        return report("PORT", "ss -tln failed", False,
+                      (proc.stderr or "").strip()[:120])
+    addrs = parse_listen_addrs(proc.stdout, 8081)
+    only_loopback = bool(addrs) and all(a == "127.0.0.1" for a in addrs)
+    return report("PORT", "port 8081 listens only on 127.0.0.1",
+                  only_loopback,
+                  "listeners: %s" % (", ".join(addrs) if addrs else "none"))
+
+
+def check_media_cache(all_ok):
+    """Media directory conforms to cache rules."""
+    try:
+        cfg = config_mod.load_config(layout.CONFIG_FILE)
+    except config_mod.ConfigError as exc:
+        return report("CACHE", "read /etc/g4music.conf", False, str(exc))
+    ok, problems, total = cache_mod.audit_media_dir(
+        layout.MEDIA_DIR, cfg.cache_limit_mb)
+    detail = ("; ".join(problems[:5]) if problems
+              else "%d bytes / %d MB limit" % (total, cfg.cache_limit_mb))
+    return report("CACHE", "media directory conforms to cache rules", ok, detail)
+
+
+def check_no_video_cache(all_ok):
+    """Obsolete video cache directory (/var/lib/g4music/video) is absent."""
+    old_video_dir = os.path.join(layout.VAR_DIR, "video")
+    return report("CACHE", "obsolete video cache directory is absent",
+                  not os.path.exists(old_video_dir),
+                  old_video_dir if os.path.exists(old_video_dir) else "")
+
+
+def print_evidence():
+    """Print firewall rules and counters (never web logs, searches, or secrets)."""
+    proc = run(["nft", "list", "table", "inet", "g4"])
+    print("--- nft list table inet g4 ---")
+    print(proc.stdout or "(no g4 table; run with the firewall applied)")
+
+
+def main(argv):
+    if os.geteuid() != 0:
+        print("g4-verify: run me as root: sudo /opt/g4music/bin/g4-verify",
+              file=sys.stderr)
+        return 1
+    ok = True
+    ok &= check_media_files(ok)
+    ok &= check_range_support(ok)
+    ok &= check_forwarding(ok)
+    ok &= check_cookie_file(ok)
+    ok &= check_services(ok)
+    ok &= check_server_service(ok)
+    ok &= check_server_listen(ok)
+    ok &= check_media_cache(ok)
+    ok &= check_no_video_cache(ok)
+    check_rpi_connect(ok)
+    print_evidence()
+    print("overall: %s" % ("PASS" if ok else "FAIL"))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

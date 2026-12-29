@@ -1,0 +1,44 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Felix
+# Send files, folders (as .zip) or the clipboard to the iMac via the Pi.
+#   tools/send [-H host] file... | folder...
+#   tools/send [-H host] -c   (clipboard)
+# Override the Pi SSH host with -H or G4_HOST (default: raspberrypi.local).
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+drop=/var/lib/g4music/drop
+host=${G4_HOST:-raspberrypi.local}
+
+if [ $# -ge 2 ] && [ "$1" = "-H" ]; then
+  host=$2
+  shift 2
+fi
+[ $# -gt 0 ] || { echo "usage: tools/send [-H host] -c | file-or-folder..." >&2; exit 2; }
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+safe() { printf '%s' "$1" | LC_ALL=C tr -c 'A-Za-z0-9._-' '_' | sed 's/^\.*//'; }
+for a in "$@"; do
+  if [ "$a" = -c ]; then
+    pbpaste > "$tmp/clipboard.txt"
+  elif [ -d "$a" ]; then
+    abs=$(cd "$a" && pwd)
+    (cd "$(dirname "$abs")" && zip -qry "$tmp/$(safe "$(basename "$abs")").zip" "$(basename "$abs")")
+  else
+    cp "$a" "$tmp/$(safe "$(basename "$a")")"
+  fi
+done
+cp "$here/imac/g4drop.sh" "$tmp/g4drop.sh.new"
+chmod 644 "$tmp"/*
+scp -q "$tmp"/* "$host:$drop"/
+# The index tells the iMac what is new (modification time and size).
+ssh "$host" 'cd /var/lib/g4music/drop && mv g4drop.sh.new g4drop.sh && for f in *; do [ "$f" = index.txt ] || stat -c "%Y-%s %n" "$f"; done > .index && mv .index index.txt'
+sent=""
+for p in "$tmp"/*; do
+  [ -e "$p" ] || continue
+  n=$(basename "$p" .new)
+  [ "$n" = "g4drop.sh" ] && continue
+  sent="${sent:+$sent }$n"
+done
+echo "sent to $host: $sent"

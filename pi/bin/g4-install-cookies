@@ -1,0 +1,189 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Felix
+"""g4-install-cookies: check, filter and install the cookie file.
+
+Run on the Pi with sudo:
+
+    sudo /opt/g4music/bin/g4-install-cookies ~/cookies.txt
+
+What it does:
+- refuses anything that is not a Netscape cookies.txt export,
+- keeps only youtube.com cookies,
+- refuses to install unless the cookie ytmusicapi needs (__Secure-3PAPISID)
+  is present - if it is missing, the export was probably made while not
+  signed in or while the wrong channel/account was selected,
+- installs the filtered file as /var/lib/g4music/secrets/cookies.txt with
+  owner g4music, mode 0600, in a 0700 directory,
+- deletes the source copy,
+- prints only the number of cookies, never a value.
+
+The logic lives in functions (install_from_file and below) so the unit
+tests can exercise it without being root; only main() insists on root.
+"""
+
+import os
+import pwd
+import stat
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+_LIB = os.path.normpath(os.path.join(HERE, "..", "lib"))
+if _LIB not in sys.path:
+    sys.path.insert(0, _LIB)
+
+import cookies  # noqa: E402
+import layout  # noqa: E402
+
+
+class InstallError(Exception):
+    """A refused installation, with a user-facing message."""
+
+
+def fail(msg):
+    print("g4-install-cookies: %s" % msg, file=sys.stderr)
+    sys.exit(1)
+
+
+def validate_source(source, target):
+    """Read the source export, refusing a source that IS the target.
+
+    The target may not exist yet (first install), so the same-file check
+    only runs when it does.
+    """
+    if not os.path.isfile(source):
+        raise InstallError("no such file: %s" % source)
+    if os.path.exists(target) and os.path.samefile(source, target):
+        raise InstallError("%s is already the installed cookie file; "
+                           "nothing to do" % source)
+    try:
+        with open(source, "r", encoding="utf-8", errors="strict") as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise InstallError("cannot read the cookie file as text: %s"
+                           % exc.__class__.__name__)
+
+
+def prepare_secrets_dir(secrets_dir, uid, gid):
+    """Create the secrets directory if needed; refuse to follow symlinks.
+
+    setup.sh makes this directory, so it normally exists; the checks
+    protect against a tampered tree (we run as root and write as root
+    into a g4music-owned directory).
+    """
+    if os.path.islink(secrets_dir):
+        raise InstallError("%s is a symlink; refusing to install" % secrets_dir)
+    os.makedirs(secrets_dir, exist_ok=True)
+    st = os.lstat(secrets_dir)
+    if not stat.S_ISDIR(st.st_mode):
+        raise InstallError("%s is not a directory" % secrets_dir)
+    os.chmod(secrets_dir, 0o700)
+    os.chown(secrets_dir, uid, gid)
+
+
+def install_cookie_text(text, target, uid, gid):
+    """Write the filtered cookies to target, 0600, owner uid:gid.
+
+    Writes to a temporary file with O_EXCL|O_NOFOLLOW and renames, so a
+    pre-planted symlink cannot redirect the write.
+    """
+    prepare_secrets_dir(os.path.dirname(target), uid, gid)
+    tmp = target + ".new"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                     getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except FileExistsError:
+        raise InstallError("%s already exists; remove it and try again" % tmp)
+    except OSError as exc:
+        raise InstallError("cannot create %s: %s" % (tmp, exc.strerror))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, 0o600)
+        os.chown(tmp, uid, gid)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def install_from_file(source, target, uid, gid):
+    """Validate, filter, install and delete the source.
+
+    Returns (kept, dropped) cookie counts; raises InstallError on any
+    refusal.  Raises nothing about privileges - main() checks those.
+    """
+    text = validate_source(source, target)
+    try:
+        all_cookies = cookies.parse(text, require_header=True)
+    except cookies.CookieFileError as exc:
+        # Not a cookie export at all - probably not sensitive, so leave
+        # the file in place and say so plainly.
+        raise InstallError(
+            "this is not a usable cookies.txt export: %s\n"
+            "the file was left in place (it does not look like a cookie "
+            "export); delete it yourself if it was meant to be one" % exc)
+
+    # From here the file IS a cookies export and may hold real session
+    # cookies.  If it must be rejected, delete the source copy too: a
+    # valid export missing one cookie must not stay readable in the SSH
+    # user's home directory.
+    def reject(msg):
+        try:
+            os.remove(source)
+        except OSError:
+            pass
+        raise InstallError(msg + "\nthe source copy has been deleted; "
+                           "export the cookies again (see docs/login.md)")
+
+    kept = cookies.filter_youtube(all_cookies)
+    dropped = len(all_cookies) - len(kept)
+    if not kept:
+        reject("the export contains no youtube.com cookies; export the "
+               "cookies for youtube.com itself")
+    if not cookies.has_apisid(kept):
+        reject("the export has no %s cookie. Were you signed in, and had "
+               "you selected the right YouTube channel before exporting?"
+               % cookies.APISID_COOKIE)
+
+    install_cookie_text(cookies.render(kept), target, uid, gid)
+
+    try:
+        os.remove(source)
+    except OSError as exc:
+        raise InstallError(
+            "installed the cookies but could not delete the source copy "
+            "(%s); delete it yourself now" % exc.__class__.__name__)
+    return len(kept), dropped
+
+
+def main(argv):
+    if os.geteuid() != 0:
+        fail("run me with sudo: sudo /opt/g4music/bin/g4-install-cookies "
+             "<cookies.txt>")
+    args = [a for a in argv[1:] if a != "--"]
+    if len(args) != 1:
+        fail("usage: g4-install-cookies <cookies.txt>")
+
+    try:
+        entry = pwd.getpwnam(layout.SERVICE_USER)
+    except KeyError:
+        fail("the system user %r does not exist; run ./setup.sh first"
+             % layout.SERVICE_USER)
+
+    try:
+        kept, dropped = install_from_file(args[0], layout.COOKIE_FILE,
+                                          entry.pw_uid, entry.pw_gid)
+    except InstallError as exc:
+        fail(str(exc))
+
+    print("installed %d youtube.com cookies (%d others dropped); "
+          "source copy deleted" % (kept, dropped))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -1,0 +1,401 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Felix
+"""Read build output, probes, and app logs sent by the iMac via the Pi's nginx log.
+
+The iMac's g4build.sh compresses each named item with gzip, base64url-encodes
+it, splits it into chunks, and sends GET requests to:
+
+    /imac-log/<run>/<name>/<n>-<total>/<piece>
+
+Nginx answers 404 and logs each request in /var/log/nginx/g4music-access.log.
+This tool fetches those log lines (via SSH from the Pi, or from local --file
+arguments for offline testing), accepts ONLY lines whose client IP matches
+10.77.0.2, reassembles pieces, reports any missing pieces, decompresses, and
+strips control characters before printing or saving.
+"""
+
+import argparse
+import base64
+import gzip
+import io
+import os
+import re
+import subprocess
+import sys
+
+DEFAULT_HOST = os.environ.get("G4_HOST", "raspberrypi.local")
+DEFAULT_ALLOW_IP = "10.77.0.2"
+MAX_DECOMPRESSED_BYTES = 50 * 1024 * 1024
+
+_PATH_RE = re.compile(
+    r"^/imac-log/"
+    r"([A-Za-z0-9._-]{1,64})/"
+    r"([A-Za-z0-9._-]{1,64})/"
+    r"([1-9][0-9]{0,5})-([1-9][0-9]{0,5})/"
+    r"([A-Za-z0-9_-]+={0,2})$"
+)
+_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]*$")
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+
+_ITEM_ORDER = {
+    "probe-info": 0,
+    "tiger-words": 1,
+    "build": 2,
+    "video-build": 3,
+    "app-log": 4,
+    "video-log": 5,
+    "crash-log": 6,
+    "video-crash-log": 7,
+    "ps": 8,
+}
+
+
+def sanitize_log_text(text):
+    """Strip ANSI escapes and control characters, keeping LF, TAB, and UTF-8."""
+    text = text.replace("\r\n", "\n")
+    text = _ANSI_OSC_RE.sub("", text)
+    text = _ANSI_CSI_RE.sub("", text)
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if ch in ("\n", "\t"):
+            out.append(ch)
+        elif (code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F
+              or 0xD800 <= code <= 0xDFFF or code in (0xFFFE, 0xFFFF)):
+            continue
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _decompress_limited(raw_gz, limit=MAX_DECOMPRESSED_BYTES):
+    with gzip.GzipFile(fileobj=io.BytesIO(raw_gz), mode="rb") as gz:
+        data = gz.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("decompressed payload exceeds %d bytes" % limit)
+    return data
+
+
+class LogItem:
+    """One named payload inside a run."""
+
+    def __init__(self, run_id, name, total, first_time):
+        self.run_id = run_id
+        self.name = name
+        self.total = total
+        self.first_time = first_time
+        self.last_time = first_time
+        self.last_seq = 0
+        self.pieces = {}
+        self.errors = []
+
+    def add_piece(self, n, total, piece, time_local, seq):
+        self.last_time = time_local
+        self.last_seq = seq
+        if total != self.total:
+            self.errors.append(
+                "conflicting total count (%d vs %d) at piece %d"
+                % (total, self.total, n)
+            )
+            return
+        if n in self.pieces:
+            if self.pieces[n] != piece:
+                self.errors.append("conflicting duplicate data for piece %d" % n)
+            return
+        self.pieces[n] = piece
+
+    def missing_pieces(self):
+        return [i for i in range(1, self.total + 1) if i not in self.pieces]
+
+    def decode(self):
+        """Return (text, error_message). Exactly one of the two is non-None."""
+        if self.errors:
+            return None, "; ".join(self.errors)
+        missing = self.missing_pieces()
+        if missing:
+            shown = ", ".join(str(m) for m in missing[:20])
+            if len(missing) > 20:
+                shown += ", ... (%d total)" % len(missing)
+            return None, (
+                "missing piece(s) %s of %d (received %d/%d)"
+                % (shown, self.total, len(self.pieces), self.total)
+            )
+        joined = "".join(self.pieces[i] for i in range(1, self.total + 1))
+        padded = joined + ("=" * (-len(joined) % 4))
+        try:
+            raw_gz = base64.urlsafe_b64decode(padded.encode("ascii"))
+        except Exception as exc:
+            return None, "invalid base64 payload: %s" % exc
+        try:
+            raw = _decompress_limited(raw_gz)
+        except Exception as exc:
+            return None, "invalid gzip payload: %s" % exc
+        text = raw.decode("utf-8", errors="replace")
+        return sanitize_log_text(text), None
+
+
+def parse_log_lines(lines, allow_ip=DEFAULT_ALLOW_IP):
+    """Parse nginx g4music access log lines into runs.
+
+    Returns (runs, ignored_other_ip), where runs is a dict mapping
+    run_id -> {name: LogItem}, and run recency is tracked via item.last_seq.
+    """
+    runs = {}
+    ignored_other_ip = 0
+    seq = 0
+    for raw_line in lines:
+        seq += 1
+        line = raw_line.rstrip("\r\n")
+        if "/imac-log/" not in line:
+            continue
+        parts = line.split("|")
+        if len(parts) < 3:
+            continue
+        time_local = parts[0].strip()
+        remote_addr = parts[1].strip()
+        request = parts[2].strip()
+
+        req_parts = request.split()
+        if len(req_parts) != 3:
+            continue
+        method, path, _proto = req_parts
+        if method != "GET" or not path.startswith("/imac-log/"):
+            continue
+
+        if remote_addr != allow_ip:
+            ignored_other_ip += 1
+            continue
+
+        match = _PATH_RE.match(path)
+        if not match:
+            continue
+        run_id, name, n_str, total_str, piece = match.groups()
+        n = int(n_str)
+        total = int(total_str)
+        if n < 1 or total < 1 or n > total:
+            continue
+
+        run_items = runs.setdefault(run_id, {})
+        item = run_items.get(name)
+        if item is None:
+            item = LogItem(run_id, name, total, time_local)
+            run_items[name] = item
+        item.add_piece(n, total, piece, time_local, seq)
+
+    return runs, ignored_other_ip
+
+
+def ordered_run_ids(runs):
+    """Return run IDs sorted oldest-to-newest by last log appearance."""
+    def _run_seq(run_id):
+        return max(item.last_seq for item in runs[run_id].values())
+    return sorted(runs.keys(), key=_run_seq)
+
+
+def ordered_item_names(run_items):
+    return sorted(
+        run_items.keys(),
+        key=lambda k: (_ITEM_ORDER.get(k, 100), k),
+    )
+
+
+def _read_local_files(paths):
+    lines = []
+    for path in paths:
+        if path == "-":
+            lines.extend(sys.stdin.readlines())
+        elif path.endswith(".gz"):
+            with gzip.open(path, "rt", encoding="utf-8", errors="replace") as fh:
+                lines.extend(fh.readlines())
+        else:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                lines.extend(fh.readlines())
+    return lines
+
+
+def _fetch_ssh_lines(host, all_logs=False):
+    if not _HOST_RE.match(host):
+        raise ValueError("invalid SSH host: %s" % host)
+    if all_logs:
+        remote_cmd = (
+            'for f in $(ls -1 /var/log/nginx/g4music-access.log.*.gz '
+            '2>/dev/null | sort -t. -k3 -rn); do '
+            '[ -r "$f" ] && zgrep "/imac-log/" "$f" || true; done; '
+            'for f in /var/log/nginx/g4music-access.log.1 '
+            '/var/log/nginx/g4music-access.log; do '
+            '[ -r "$f" ] && grep "/imac-log/" "$f" || true; done'
+        )
+    else:
+        remote_cmd = (
+            'for f in /var/log/nginx/g4music-access.log.1 '
+            '/var/log/nginx/g4music-access.log; do '
+            '[ -r "$f" ] && grep "/imac-log/" "$f" || true; done'
+        )
+    proc = subprocess.run(
+        ["ssh", host, remote_cmd],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if proc.returncode != 0:
+        msg = proc.stderr.strip() or ("ssh exited with status %d" % proc.returncode)
+        raise RuntimeError(msg)
+    return proc.stdout.splitlines(True)
+
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="imac-log",
+        description="Read build output, probes, and logs sent by the iMac via the Pi's nginx log.",
+    )
+    p.add_argument(
+        "--file", "-f", action="append", dest="files",
+        help="Read nginx access log from local file(s) (or '-' for stdin) instead of SSH.",
+    )
+    p.add_argument(
+        "--host", default=DEFAULT_HOST,
+        help="SSH host alias for the Pi (default: %s)." % DEFAULT_HOST,
+    )
+    p.add_argument(
+        "--all-logs", action="store_true",
+        help="Include rotated .gz access logs when reading over SSH.",
+    )
+    p.add_argument(
+        "--allow-ip", default=DEFAULT_ALLOW_IP,
+        help="Only accept log lines from this client IP (default: %s)." % DEFAULT_ALLOW_IP,
+    )
+    p.add_argument(
+        "--list", "-l", action="store_true",
+        help="List available runs and items without printing contents.",
+    )
+    p.add_argument(
+        "--run",
+        help="Select a specific run ID (default: latest).",
+    )
+    p.add_argument(
+        "--name",
+        help="Select a specific item name (e.g. build, video-build, probe-info, tiger-words, app-log, video-log, crash-log, video-crash-log, ps).",
+    )
+    p.add_argument(
+        "--raw", action="store_true",
+        help="Print decoded item text without headers (requires a single selected item).",
+    )
+    p.add_argument(
+        "--out", "-o",
+        help="Write decoded item text to PATH without headers (requires a single selected item).",
+    )
+    return p
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        if args.files:
+            lines = _read_local_files(args.files)
+        else:
+            lines = _fetch_ssh_lines(args.host, all_logs=args.all_logs)
+    except Exception as exc:
+        print("imac-log: %s" % exc, file=sys.stderr)
+        return 1
+
+    runs, _ignored = parse_log_lines(lines, allow_ip=args.allow_ip)
+    run_ids = ordered_run_ids(runs)
+
+    if args.list:
+        if not run_ids:
+            print("(no logs found from %s)" % args.allow_ip)
+            return 0
+        for rid in run_ids:
+            for name in ordered_item_names(runs[rid]):
+                item = runs[rid][name]
+                missing = item.missing_pieces()
+                if item.errors:
+                    status = "ERROR: %s" % "; ".join(item.errors)
+                elif missing:
+                    shown = ",".join(str(m) for m in missing[:10])
+                    if len(missing) > 10:
+                        shown += ",..."
+                    status = "INCOMPLETE (missing: %s)" % shown
+                else:
+                    status = "OK"
+                print("%s\t%s\t%d/%d\t%s\t%s" % (
+                    rid, name, len(item.pieces), item.total,
+                    item.last_time, status,
+                ))
+        return 0
+
+    if not run_ids:
+        print("imac-log: no logs found from %s" % args.allow_ip, file=sys.stderr)
+        return 1
+
+    if args.run:
+        if args.run not in runs:
+            print("imac-log: run not found: %s" % args.run, file=sys.stderr)
+            return 1
+        target_run = args.run
+    elif args.name:
+        matching = [rid for rid in run_ids if args.name in runs[rid]]
+        if not matching:
+            print("imac-log: no run contains item '%s'" % args.name, file=sys.stderr)
+            return 1
+        target_run = matching[-1]
+    else:
+        target_run = run_ids[-1]
+
+    run_items = runs[target_run]
+    if args.name:
+        if args.name not in run_items:
+            print("imac-log: item '%s' not found in run %s" % (args.name, target_run),
+                  file=sys.stderr)
+            return 1
+        selected = [run_items[args.name]]
+    else:
+        selected = [run_items[k] for k in ordered_item_names(run_items)]
+
+    if (args.raw or args.out) and len(selected) != 1:
+        names = ", ".join(it.name for it in selected)
+        print(
+            "imac-log: --raw/--out requires a single item; pass --name (%s)" % names,
+            file=sys.stderr,
+        )
+        return 2
+
+    rc = 0
+    for idx, item in enumerate(selected):
+        text, err = item.decode()
+        if err is not None:
+            print("imac-log: ERROR: %s/%s: %s" % (item.run_id, item.name, err),
+                  file=sys.stderr)
+            rc = 1
+            continue
+        if args.out:
+            out_dir = os.path.dirname(os.path.abspath(args.out))
+            if out_dir and not os.path.isdir(out_dir):
+                os.makedirs(out_dir, exist_ok=True)
+            tmp_out = args.out + ".tmp.%d" % os.getpid()
+            with open(tmp_out, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(text)
+            os.replace(tmp_out, args.out)
+            print("wrote %s (%d bytes from %s/%s)" % (
+                args.out, len(text.encode("utf-8")), item.run_id, item.name),
+                file=sys.stderr)
+        elif args.raw:
+            sys.stdout.write(text)
+        else:
+            if idx > 0:
+                sys.stdout.write("\n")
+            sys.stdout.write("=== %s / %s (%d/%d pieces, %s) ===\n" % (
+                item.run_id, item.name, len(item.pieces), item.total, item.last_time))
+            sys.stdout.write(text)
+            if text and not text.endswith("\n"):
+                sys.stdout.write("\n")
+
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

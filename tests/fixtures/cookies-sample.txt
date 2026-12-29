@@ -1,0 +1,13 @@
+# Netscape HTTP Cookie File
+# INVENTED VALUES for the unit tests only.  These cookies are not real
+# and were never issued by any server.  Do not replace them with real
+# ones; real cookie files must never be committed.
+.youtube.com	TRUE	/	TRUE	1893456000	VISITOR_INFO1_LIVE	INVENTED-VISITOR-VALUE-0001
+.youtube.com	TRUE	/	TRUE	0	YSC	INVENTED-YSC-VALUE-0002
+.youtube.com	TRUE	/	TRUE	1893456000	SID	INVENTED-SID-VALUE-0003
+.youtube.com	TRUE	/	TRUE	1893456000	__Secure-1PAPISID	INVENTED-1PAPISID-VALUE-0004
+.youtube.com	TRUE	/	TRUE	1893456000	__Secure-3PAPISID	INVENTED-SAPISID-VALUE-abc123
+.youtube.com	TRUE	/	TRUE	1893456000	LOGIN_INFO	INVENTED-LOGIN-VALUE-0006
+#HttpOnly_.youtube.com	TRUE	/	TRUE	1893456000	VISITOR_INFO1_LIVE	INVENTED-VISITOR-VALUE-0007
+.google.com	TRUE	/	TRUE	1893456000	NID	INVENTED-GOOGLE-NID-VALUE-0008
+.accounts.google.com	TRUE	/	TRUE	1893456000	__Secure-1PSID	INVENTED-GOOGLE-PSID-VALUE-0009

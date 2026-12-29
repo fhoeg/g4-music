@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Felix
+#
+# Pinned Python packages for the g4-music Pi.
+#
+# yt-dlp needs Python 3.11+, yt-dlp-ejs, and a JavaScript runtime; the
+# [default,deno] extra pulls the Deno wheel alongside yt-dlp.
+# Installed into /opt/g4music/venv by setup.sh.
+
+yt-dlp[default,deno]==2026.12.12
+ytmusicapi==1.12.5
