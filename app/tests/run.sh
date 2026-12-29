@@ -108,13 +108,13 @@ python3 "$HERE/test_server_proxy.py" 0 "$READY_FILE" >"$TMP/server.out" 2>"$TMP/
 SRV_PID=$!
 
 i=0
-while [ ! -s "$READY_FILE" ] && [ "$i" -lt 50 ]; do
+while [ ! -s "$READY_FILE" ] && [ "$i" -lt 600 ] && kill -0 "$SRV_PID" 2>/dev/null; do   # CI runners can be slow
   sleep 0.1
   i=$((i + 1))
 done
 if [ ! -s "$READY_FILE" ]; then
   echo "FAIL: test_server_proxy.py did not start" >&2
-  cat "$TMP/server.err" >&2
+  cat "$TMP/server.out" "$TMP/server.err" >&2
   exit 1
 fi
 BASE_URL=$(cat "$READY_FILE")

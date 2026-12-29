@@ -915,7 +915,7 @@ class TestG4BuildAndReturnPath(unittest.TestCase):
         self.assertIn("bffa601652dbc6cb9958a5d7ff16e900e1c72c0e", text)
         if shutil.which("git") and os.path.isdir(os.path.join(ROOT, ".git")):
             p = subprocess.run(
-                ["git", "-C", ROOT, "ls-files"],
+                ["git", "-c", "safe.directory=" + ROOT, "-C", ROOT, "ls-files"],   # CI containers own the checkout differently
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
             self.assertEqual(p.returncode, 0)
