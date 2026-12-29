@@ -2,6 +2,8 @@
 
 YouTube Music and video for PowerPC Macs with Mac OS X Tiger, through a Raspberry Pi.
 
+![G4 Video and G4 Music running on an iMac G4 with Mac OS X Tiger](docs/screenshot.png)
+
 Two native Mac OS X 10.4 Tiger applications — **G4 Music** and **G4 Video** — talk over a direct, isolated Ethernet cable (`10.77.0.1` ↔ `10.77.0.2`) to a Raspberry Pi that handles TLS, YouTube access, audio repackaging, and live video streaming.
 
 *Shared as is. Not affiliated with Apple, Google, or YouTube.*
