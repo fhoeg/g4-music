@@ -35,6 +35,9 @@ void G4LogInitWithAppName(NSString *appName, NSString *logPath, NSString *versio
         if ([useName isEqualToString:@"G4 Video"]) {
             path = [NSHomeDirectory() stringByAppendingPathComponent:
                 @"Library/Logs/G4Video.log"];
+        } else if ([useName isEqualToString:@"G4 Chat"]) {
+            path = [NSHomeDirectory() stringByAppendingPathComponent:
+                @"Library/Logs/G4Chat.log"];
         } else {
             path = [NSHomeDirectory() stringByAppendingPathComponent:
                 @"Library/Logs/G4Music.log"];
@@ -185,6 +188,9 @@ void G4LogWrite(NSString *format, ...) {
         _playlistsGen = 0;
         _playlistGen = 0;
         _searchGen = 0;
+        _artistGen = 0;
+        _matchGen = 0;
+        _statusGen = 0;
         _coverGen = 0;
         _listTimeout = 120.0;
         _prepareTimeout = 15.0;
@@ -239,6 +245,11 @@ void G4LogWrite(NSString *format, ...) {
 - (void)invalidatePendingListRequests {
     _playlistGen += 1;
     _searchGen += 1;
+    _artistGen += 1;
+}
+
+- (void)invalidatePendingMatchRequests {
+    _matchGen += 1;
 }
 
 - (void)invalidatePendingCoverRequests {
@@ -285,6 +296,11 @@ void G4LogWrite(NSString *format, ...) {
 
     _playlistGen += 1;
     _searchGen += 1;
+    _artistGen += 1;
+    if (playlistID != nil && [playlistID hasPrefix:@"local-"]) {
+        G4LogWrite(@"api refuse_local_playlist");
+        return _playlistGen;
+    }
     encID = [G4Api percentEncode:playlistID];
     if (refresh) {
         urlStr = [NSString stringWithFormat:@"%@/api/playlist?id=%@&refresh=1",
@@ -323,6 +339,7 @@ void G4LogWrite(NSString *format, ...) {
 
     _searchGen += 1;
     _playlistGen += 1;
+    _artistGen += 1;
     useKind = (kind != nil && [kind length] > 0) ? kind : @"songs";
     encQ = [G4Api percentEncode:query];
     encKind = [G4Api percentEncode:useKind];
@@ -344,6 +361,145 @@ void G4LogWrite(NSString *format, ...) {
     }
     [self _startRequestWithJob:job];
     return _searchGen;
+}
+
+- (NSInteger)fetchArtistWithID:(NSString *)artistID
+                        target:(id)target
+                        action:(SEL)action {
+    NSString *encID;
+    NSString *urlStr;
+    NSMutableDictionary *job;
+
+    _artistGen += 1;
+    _playlistGen += 1;
+    _searchGen += 1;
+    encID = [G4Api percentEncode:artistID];
+    urlStr = [NSString stringWithFormat:@"%@/api/artist?id=%@", _baseURL, encID];
+
+    job = [NSMutableDictionary dictionary];
+    [job setObject:@"GET" forKey:@"method"];
+    [job setObject:urlStr forKey:@"url"];
+    [job setObject:[NSNumber numberWithDouble:_listTimeout] forKey:@"timeout"];
+    [job setObject:@"artist" forKey:@"kind"];
+    [job setObject:(artistID != nil ? artistID : @"") forKey:@"contextID"];
+    [job setObject:[NSNumber numberWithInt:(int)_artistGen] forKey:@"gen"];
+    if (target != nil) {
+        [job setObject:target forKey:@"target"];
+    }
+    if (action != NULL) {
+        [job setObject:NSStringFromSelector(action) forKey:@"action"];
+    }
+    [self _startRequestWithJob:job];
+    return _artistGen;
+}
+
+- (NSInteger)matchSongWithArtist:(NSString *)artist
+                           title:(NSString *)title
+                          target:(id)target
+                          action:(SEL)action {
+    NSString *urlStr;
+    NSString *body;
+    NSMutableDictionary *job;
+    NSTimeInterval useTimeout;
+
+    _matchGen += 1;
+    urlStr = [NSString stringWithFormat:@"%@/api/match", _baseURL];
+    body = [NSString stringWithFormat:@"artist=%@&title=%@",
+        [G4Api percentEncode:(artist != nil ? artist : @"")],
+        [G4Api percentEncode:(title != nil ? title : @"")]];
+    useTimeout = (_prepareTimeout > 20.0) ? _prepareTimeout : 20.0;
+
+    job = [NSMutableDictionary dictionary];
+    [job setObject:@"POST" forKey:@"method"];
+    [job setObject:urlStr forKey:@"url"];
+    [job setObject:body forKey:@"body"];
+    [job setObject:[NSNumber numberWithDouble:useTimeout] forKey:@"timeout"];
+    [job setObject:@"match" forKey:@"kind"];
+    [job setObject:@"" forKey:@"contextID"];
+    [job setObject:[NSNumber numberWithInt:(int)_matchGen] forKey:@"gen"];
+    if (target != nil) {
+        [job setObject:target forKey:@"target"];
+    }
+    if (action != NULL) {
+        [job setObject:NSStringFromSelector(action) forKey:@"action"];
+    }
+    [self _startRequestWithJob:job];
+    return _matchGen;
+}
+
+- (NSInteger)fetchStatusWithTarget:(id)target
+                            action:(SEL)action {
+    NSString *urlStr;
+    NSMutableDictionary *job;
+
+    _statusGen += 1;
+    urlStr = [NSString stringWithFormat:@"%@/api/status", _baseURL];
+
+    job = [NSMutableDictionary dictionary];
+    [job setObject:@"GET" forKey:@"method"];
+    [job setObject:urlStr forKey:@"url"];
+    [job setObject:[NSNumber numberWithDouble:_prepareTimeout] forKey:@"timeout"];
+    [job setObject:@"status" forKey:@"kind"];
+    [job setObject:@"" forKey:@"contextID"];
+    [job setObject:[NSNumber numberWithInt:(int)_statusGen] forKey:@"gen"];
+    if (target != nil) {
+        [job setObject:target forKey:@"target"];
+    }
+    if (action != NULL) {
+        [job setObject:NSStringFromSelector(action) forKey:@"action"];
+    }
+    [self _startRequestWithJob:job];
+    return _statusGen;
+}
+
+- (void)createYouTubePlaylistWithTitle:(NSString *)title
+                              videoIDs:(NSArray *)videoIDs
+                               account:(NSString *)account
+                             requestID:(NSString *)requestID
+                                target:(id)target
+                                action:(SEL)action {
+    NSString *urlStr;
+    NSMutableString *idsJoined;
+    NSString *body;
+    NSMutableDictionary *job;
+    NSDictionary *extraHeaders;
+    NSUInteger i;
+
+    urlStr = [NSString stringWithFormat:@"%@/api/library/create", _baseURL];
+    idsJoined = [NSMutableString string];
+    if (videoIDs != nil) {
+        for (i = 0; i < [videoIDs count]; i++) {
+            if (i > 0) {
+                [idsJoined appendString:@","];
+            }
+            [idsJoined appendString:[G4Api percentEncode:[videoIDs objectAtIndex:i]]];
+        }
+    }
+    body = [NSString stringWithFormat:@"title=%@&ids=%@&account=%@&request_id=%@",
+        [G4Api percentEncode:(title != nil ? title : @"")],
+        idsJoined,
+        [G4Api percentEncode:(account != nil ? account : @"")],
+        [G4Api percentEncode:(requestID != nil ? requestID : @"")]];
+    extraHeaders = [NSDictionary dictionaryWithObjectsAndKeys:
+        @"G4Music", @"X-G4-Client",
+        nil];
+
+    job = [NSMutableDictionary dictionary];
+    [job setObject:@"POST" forKey:@"method"];
+    [job setObject:urlStr forKey:@"url"];
+    [job setObject:body forKey:@"body"];
+    [job setObject:extraHeaders forKey:@"extraHeaders"];
+    [job setObject:[NSNumber numberWithDouble:60.0] forKey:@"timeout"];
+    [job setObject:@"library_create" forKey:@"kind"];
+    [job setObject:(requestID != nil ? requestID : @"") forKey:@"contextID"];
+    [job setObject:[NSNumber numberWithInt:0] forKey:@"gen"];
+    if (target != nil) {
+        [job setObject:target forKey:@"target"];
+    }
+    if (action != NULL) {
+        [job setObject:NSStringFromSelector(action) forKey:@"action"];
+    }
+    [self _startRequestWithJob:job];
 }
 
 - (NSInteger)fetchCoverAtPath:(NSString *)coverPath
@@ -484,6 +640,42 @@ void G4LogWrite(NSString *format, ...) {
     [self _startRequestWithJob:job];
 }
 
+- (void)requestChatPath:(NSString *)subpath
+                 method:(NSString *)method
+                   body:(NSString *)formBody
+                timeout:(NSTimeInterval)timeout
+                   kind:(NSString *)kind
+              contextID:(NSString *)contextID
+             generation:(NSInteger)generation
+                 target:(id)target
+                 action:(SEL)action {
+    NSString *urlStr;
+    NSMutableDictionary *job;
+    NSTimeInterval useTimeout;
+
+    useTimeout = (timeout > 0.0) ? timeout : _listTimeout;
+    urlStr = [NSString stringWithFormat:@"%@/api/chat/%@",
+        _baseURL, (subpath != nil ? subpath : @"")];
+
+    job = [NSMutableDictionary dictionary];
+    [job setObject:(method != nil ? method : @"GET") forKey:@"method"];
+    [job setObject:urlStr forKey:@"url"];
+    if (formBody != nil) {
+        [job setObject:formBody forKey:@"body"];
+    }
+    [job setObject:[NSNumber numberWithDouble:useTimeout] forKey:@"timeout"];
+    [job setObject:(kind != nil ? kind : @"chat") forKey:@"kind"];
+    [job setObject:(contextID != nil ? contextID : @"") forKey:@"contextID"];
+    [job setObject:[NSNumber numberWithInt:(int)generation] forKey:@"gen"];
+    if (target != nil) {
+        [job setObject:target forKey:@"target"];
+    }
+    if (action != NULL) {
+        [job setObject:NSStringFromSelector(action) forKey:@"action"];
+    }
+    [self _startRequestWithJob:job];
+}
+
 - (void)_startRequestWithJob:(NSDictionary *)job {
     [NSThread detachNewThreadSelector:@selector(_workerRunJob:)
                              toTarget:self
@@ -530,6 +722,20 @@ void G4LogWrite(NSString *format, ...) {
         [req setValue:@"application/x-www-form-urlencoded; charset=utf-8"
             forHTTPHeaderField:@"Content-Type"];
         [req setHTTPBody:[bodyStr dataUsingEncoding:NSUTF8StringEncoding]];
+    }
+    {
+        NSDictionary *extraHeaders = [job objectForKey:@"extraHeaders"];
+        if (extraHeaders != nil && [extraHeaders isKindOfClass:[NSDictionary class]]) {
+            NSArray *hKeys = [extraHeaders allKeys];
+            NSUInteger hi;
+            for (hi = 0; hi < [hKeys count]; hi++) {
+                NSString *hk = [hKeys objectAtIndex:hi];
+                NSString *hv = [extraHeaders objectForKey:hk];
+                if (hk != nil && hv != nil) {
+                    [req setValue:hv forHTTPHeaderField:hk];
+                }
+            }
+        }
     }
 
     resp = nil;
@@ -692,6 +898,19 @@ void G4LogWrite(NSString *format, ...) {
     if ([kind isEqualToString:@"search"] && [result generation] != _searchGen) {
         G4LogWrite(@"api discard stale search kind=%@ gen=%ld current=%ld",
             [result contextID], (long)[result generation], (long)_searchGen);
+        return;
+    }
+    if ([kind isEqualToString:@"artist"] && [result generation] != _artistGen) {
+        G4LogWrite(@"api discard stale artist id=%@ gen=%ld current=%ld",
+            [result contextID], (long)[result generation], (long)_artistGen);
+        return;
+    }
+    if ([kind isEqualToString:@"match"] && [result generation] != _matchGen) {
+        G4LogWrite(@"api discard stale match gen=%ld current=%ld",
+            (long)[result generation], (long)_matchGen);
+        return;
+    }
+    if ([kind isEqualToString:@"status"] && [result generation] != _statusGen) {
         return;
     }
     if ([kind isEqualToString:@"cover"] && [result generation] != _coverGen) {

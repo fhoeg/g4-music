@@ -8,6 +8,8 @@
 #import "Compat.h"
 #import "Api.h"
 #import "Player.h"
+#import "LocalPlaylists.h"
+#import "PlaylistBuilder.h"
 
 NSImage *G4MakeSquareCroppedImage(NSImage *source, CGFloat targetSide);
 
@@ -17,6 +19,12 @@ typedef enum {
     G4SymbolNext  = 2,
     G4SymbolPrev  = 3
 } G4ButtonSymbol;
+
+typedef enum {
+    G4ListModeSongs   = 0,
+    G4ListModeAlbums  = 1,
+    G4ListModeArtists = 2
+} G4ListMode;
 
 @interface G4SymbolButton : NSButton {
     G4ButtonSymbol _symbol;
@@ -55,9 +63,14 @@ typedef enum {
 
 @end
 
+@interface G4TableView : NSTableView
+@end
+
 @interface AppController : NSObject {
     G4Api *_api;
     G4Player *_player;
+    G4LocalPlaylistStore *_localPlaylists;
+    G4PlaylistBuilder *_playlistBuilder;
 
     NSWindow *_window;
     NSWindow *_coverWindow;
@@ -75,6 +88,19 @@ typedef enum {
 
     NSSplitView *_splitView;
     NSView *_leftPane;
+    NSScrollView *_leftScroll;
+    NSBox *_buildBox;
+    NSTextField *_buildTitleField;
+    NSProgressIndicator *_buildProgressBar;
+    NSTextField *_buildDetailField;
+    NSButton *_buildCancelButton;
+    NSView *_rightPane;
+    NSView *_rightHeaderBar;
+    NSButton *_rightBackButton;
+    NSTextField *_rightHeaderTitleField;
+    NSSegmentedControl *_artistTabControl;
+    NSButton *_saveToYouTubeButton;
+    NSScrollView *_rightScroll;
     NSSearchField *_searchField;
     NSSegmentedControl *_searchKindControl;
     NSTableView *_playlistTable;
@@ -82,15 +108,39 @@ typedef enum {
     NSTextField *_statusField;
 
     NSMutableArray *_playlists;
+    NSMutableArray *_sidebarRows;
     NSMutableArray *_tracks;
     NSMutableArray *_albums;
+    NSMutableArray *_artists;
     NSMutableArray *_searchResultsTracks;
     NSMutableArray *_searchResultsAlbums;
+    NSMutableArray *_searchResultsArtists;
     NSString *_searchResultsKind;
     NSString *_lastSearchQuery;
     BOOL _hasSearchResults;
-    BOOL _showingAlbums;
+    G4ListMode _listMode;
+    BOOL _viewingArtist;
+    BOOL _artistShowingAlbums;
     BOOL _viewingOpenedAlbum;
+    BOOL _openedAlbumFromArtist;
+    BOOL _pendingAlbumFromArtist;
+    NSString *_pendingAlbumTitle;
+    NSString *_openedAlbumTitle;
+    NSString *_currentArtistID;
+    NSString *_currentArtistName;
+    NSMutableArray *_artistTracks;
+    NSMutableArray *_artistAlbums;
+    NSString *_viewingLocalPlaylistID;
+    NSString *_lastChatLocalPlaylistID;
+    BOOL _canSavePlaylists;
+    NSString *_accountName;
+    BOOL _savingPlaylist;
+    NSString *_savingLocalPlaylistID;
+    NSUInteger _savingRequestedCount;
+    BOOL _preserveStatusAfterReload;
+    BOOL _deferSidebarRefreshAfterEdit;
+    NSInteger _testConfirmSaveResult;
+    NSString *_lastSaveDialogText;
     BOOL _searchInFlight;
 
     NSString *_sortColumnID;
@@ -103,9 +153,15 @@ typedef enum {
     BOOL _loadingTracks;
     BOOL _suppressSelectionLoad;
     BOOL _refreshAfterPlaylists;
+    BOOL _ipcRegistered;
+    BOOL _playFirstOnNextSearch;
+    NSString *_lastBroadcastStateKey;
 }
 
 - (id)initWithApi:(G4Api *)api player:(G4Player *)player;
+- (id)initWithApi:(G4Api *)api
+           player:(G4Player *)player
+localPlaylistsPath:(NSString *)localPlaylistsPath;
 - (void)buildUI;
 - (void)buildMenus;
 - (void)loadInitialPlaylists;
@@ -126,8 +182,35 @@ typedef enum {
 
 - (void)performSearchQuery:(NSString *)query kind:(NSString *)kind;
 - (void)openAlbumAtRow:(NSInteger)row;
+- (void)openArtistAtRow:(NSInteger)row;
+- (void)rightBackClicked:(id)sender;
+- (void)artistTabChanged:(id)sender;
 - (void)showSearchResults;
 - (void)sortByColumnIdentifier:(NSString *)ident;
+
+- (BOOL)startPlaylistBuildWithTitle:(NSString *)title
+                            minutes:(NSInteger)minutes
+                              songs:(NSArray *)songs;
+- (BOOL)startPlaylistAddWithTitle:(NSString *)title
+                       hasMinutes:(BOOL)hasMinutes
+                          minutes:(NSInteger)minutes
+                            songs:(NSArray *)songs;
+- (void)cancelPlaylistBuild:(id)sender;
+- (void)renameSelectedLocalPlaylist:(id)sender;
+- (void)deleteSelectedLocalPlaylist:(id)sender;
+- (void)removeSelectedSongFromLocalPlaylist:(id)sender;
+- (NSString *)renameLocalPlaylistID:(NSString *)playlistID toTitle:(NSString *)newTitle;
+- (BOOL)deleteLocalPlaylistID:(NSString *)playlistID confirm:(BOOL)confirm;
+- (BOOL)removeTrackFromCurrentLocalPlaylist:(NSDictionary *)track;
+- (void)selectLocalPlaylistWithID:(NSString *)playlistID;
+- (void)refreshServerStatus;
+- (void)saveToYouTubeClicked:(id)sender;
+- (void)setTestConfirmSaveResult:(NSInteger)result;
+
+- (void)registerIPC;
+- (void)unregisterIPC;
+- (NSDictionary *)currentPlaybackStateDictionary;
+- (BOOL)handleRemoteCommandDictionary:(NSDictionary *)info;
 
 - (NSWindow *)window;
 - (NSWindow *)coverWindow;
@@ -135,10 +218,19 @@ typedef enum {
 - (G4CoverView *)coverPreviewView;
 - (G4Api *)api;
 - (G4Player *)player;
+- (G4LocalPlaylistStore *)localPlaylists;
+- (G4PlaylistBuilder *)playlistBuilder;
 - (NSArray *)playlists;
+- (NSArray *)sidebarRows;
 - (NSArray *)tracks;
 - (NSArray *)albums;
+- (NSArray *)artists;
+- (G4ListMode)listMode;
 - (BOOL)showingAlbums;
+- (BOOL)viewingArtist;
+- (BOOL)viewingOpenedAlbum;
+- (NSString *)viewingLocalPlaylistID;
+- (NSString *)lastChatLocalPlaylistID;
 - (BOOL)hasSearchResults;
 - (NSString *)sortColumnID;
 - (BOOL)sortAscending;
@@ -149,11 +241,29 @@ typedef enum {
 - (NSSearchField *)searchField;
 - (NSSegmentedControl *)searchKindControl;
 - (NSView *)leftPane;
+- (NSBox *)buildBox;
+- (NSProgressIndicator *)buildProgressBar;
+- (NSTextField *)buildDetailField;
+- (NSView *)rightPane;
+- (NSView *)rightHeaderBar;
+- (NSButton *)rightBackButton;
+- (NSTextField *)rightHeaderTitleField;
+- (NSSegmentedControl *)artistTabControl;
+- (NSButton *)saveToYouTubeButton;
+- (BOOL)canSavePlaylists;
+- (NSString *)accountName;
+- (BOOL)savingPlaylist;
+- (NSString *)lastSaveDialogText;
 - (G4SeekSlider *)progressSlider;
 - (NSSlider *)volumeSlider;
 - (NSTableView *)playlistTable;
 - (NSTableView *)trackTable;
 
+@end
+
+@interface NSObject (G4TableViewExtraDelegate)
+- (NSMenu *)tableView:(NSTableView *)tableView contextMenuForRow:(NSInteger)row;
+- (BOOL)tableViewDidPressDeleteKey:(NSTableView *)tableView;
 @end
 
 @interface NSObject (G4AppSpaceDelegate)

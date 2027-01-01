@@ -1,0 +1,490 @@
+/* Sunflower static website stylesheet — pure CSS, zero external requests. */
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  margin: 0;
+  font: 13px/1.55 Verdana, "DejaVu Sans", "Liberation Sans", sans-serif;
+  color: #222;
+  background: #fff;
+}
+
+a {
+  color: #1656a8;
+}
+
+a:hover {
+  color: #0b3a78;
+}
+
+a:focus-visible,
+.btn:focus-visible,
+.nav a:focus-visible {
+  outline: 2px solid #1d63c4;
+  outline-offset: 2px;
+}
+
+img {
+  max-width: 100%;
+  height: auto;
+}
+
+/* Top pinstripe bar with segmented glossy pill tabs */
+.nav {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 0;
+  background: repeating-linear-gradient(#fff 0 1px, #eef0f3 1px 3px);
+  border-bottom: 1px solid #b8bec8;
+  padding: 9px 12px;
+}
+
+.nav-pills {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.nav a {
+  padding: 4px 16px;
+  border: 1px solid #8f96a0;
+  border-left: 0;
+  background: linear-gradient(#ffffff, #dedede 50%, #d2d2d2 51%, #efefef);
+  color: #222;
+  text-decoration: none;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.nav a:first-child {
+  border-left: 1px solid #8f96a0;
+  border-radius: 13px 0 0 13px;
+}
+
+.nav a:last-child {
+  border-radius: 0 13px 13px 0;
+}
+
+.nav a:hover {
+  background: linear-gradient(#ffffff, #e9eff7 50%, #dce6f4 51%, #f4f8fc);
+}
+
+.nav a.on {
+  background: linear-gradient(#d4ecff, #72b6f4 50%, #4b9be9 51%, #addaff);
+  border-color: #2d6fbd;
+  color: #062547;
+  font-weight: bold;
+}
+
+/* Hero header */
+.hero {
+  text-align: center;
+  padding: 36px 18px 28px;
+  max-width: 920px;
+  margin: 0 auto;
+}
+
+.hero-compact {
+  padding: 28px 18px 18px;
+}
+
+.flower {
+  width: 64px;
+  height: 64px;
+  margin: 0 auto 12px;
+  border-radius: 50%;
+  background: repeating-conic-gradient(#ffb300 0 18deg, #ffd54a 18deg 36deg);
+  position: relative;
+  box-shadow: 0 4px 10px rgba(0, 0, 0, 0.24);
+}
+
+.flower::after {
+  content: "";
+  position: absolute;
+  inset: 17px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 30%, #a9743a, #4a2a08);
+}
+
+.hero h1 {
+  font: 300 42px/1.12 "Helvetica Neue", Helvetica, Arial, sans-serif;
+  margin: 0;
+  color: #1c1c1c;
+  letter-spacing: -0.5px;
+}
+
+.hero .tagline {
+  font-size: 16px;
+  color: #4d5560;
+  margin: 10px auto 18px;
+  max-width: 620px;
+}
+
+.hero-actions {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 24px;
+}
+
+.hero-shot {
+  margin: 0 auto;
+  max-width: 680px;
+}
+
+.hero-shot img,
+.shot img {
+  display: block;
+  margin: 0 auto;
+  border-radius: 7px;
+  border: 1px solid #9aa2ad;
+  box-shadow: 0 12px 26px rgba(0, 0, 0, 0.2);
+}
+
+figcaption {
+  margin-top: 8px;
+  font-size: 11px;
+  color: #555e69;
+}
+
+/* Glossy 2002-style pill buttons */
+.btn {
+  display: inline-block;
+  padding: 6px 22px;
+  border-radius: 16px;
+  border: 1px solid #2d6fbd;
+  background: linear-gradient(#e8f6ff, #72bcff 48%, #419df6 52%, #a2d8ff);
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.7);
+  color: #052547;
+  font-weight: bold;
+  font-size: 12px;
+  text-decoration: none;
+}
+
+.btn:hover {
+  background: linear-gradient(#f2faff, #84c5ff 48%, #52a6f8 52%, #b5e1ff);
+  color: #031a33;
+}
+
+.btn-secondary {
+  border-color: #8f96a0;
+  background: linear-gradient(#ffffff, #e2e5ea 48%, #d4d8df 52%, #f1f3f6);
+  color: #1f242b;
+}
+
+.btn-secondary:hover {
+  background: linear-gradient(#ffffff, #edf0f4 48%, #dfe3ea 52%, #f7f8fa);
+  color: #111;
+}
+
+/* Alternating product sections */
+.prod {
+  display: flex;
+  gap: 32px;
+  max-width: 920px;
+  margin: 0 auto;
+  padding: 36px 20px;
+  border-top: 1px solid #dce1e8;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.prod.flip {
+  flex-direction: row-reverse;
+}
+
+.copy {
+  flex: 1 1 280px;
+  min-width: 240px;
+}
+
+.shot {
+  flex: 1 1 320px;
+  min-width: 260px;
+  text-align: center;
+  margin: 0;
+}
+
+.shot-pair {
+  display: grid;
+  gap: 14px;
+}
+
+.app-icon {
+  width: 76px;
+  height: 76px;
+  display: block;
+}
+
+h2 {
+  margin: 6px 0 4px;
+  font: 300 28px/1.2 "Helvetica Neue", Helvetica, Arial, sans-serif;
+  color: #1c1c1c;
+}
+
+h3 {
+  margin: 2px 0 10px;
+  font-size: 14px;
+  color: #1b5fb5;
+}
+
+ul,
+ol {
+  padding-left: 20px;
+  color: #333;
+}
+
+li {
+  margin-bottom: 5px;
+}
+
+.meta-note {
+  display: block;
+  color: #555e69;
+  font-size: 11px;
+  margin-top: 8px;
+}
+
+/* Band sections (How it works, What you need, Steps, Download, Good to know) */
+.band {
+  border-top: 1px solid #d5dbe3;
+  padding: 34px 18px;
+  background: #fff;
+}
+
+.band-tint {
+  background: linear-gradient(#f4f7fb, #e7edf5);
+}
+
+.in {
+  max-width: 860px;
+  margin: 0 auto;
+}
+
+.in h2 {
+  text-align: center;
+  margin-bottom: 10px;
+}
+
+.lead {
+  text-align: center;
+  color: #4a525d;
+  max-width: 660px;
+  margin: 0 auto 22px;
+}
+
+/* Diagram box */
+.diagram-box {
+  background: #fff;
+  border: 1px solid #bcc4cf;
+  border-radius: 8px;
+  padding: 16px 12px;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.06);
+  text-align: center;
+}
+
+.diagram-box svg {
+  width: 100%;
+  max-width: 760px;
+  height: auto;
+  display: block;
+  margin: 0 auto;
+}
+
+/* Cards & tables */
+.cards {
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.card {
+  flex: 1 1 170px;
+  min-width: 150px;
+  background: #fff;
+  border: 1px solid #bcc4cf;
+  border-radius: 8px;
+  padding: 14px;
+  box-shadow: 0 3px 8px rgba(0, 0, 0, 0.07);
+}
+
+.card h3 {
+  margin: 6px 0 6px;
+  font-size: 13px;
+}
+
+.step-num {
+  display: inline-block;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  text-align: center;
+  line-height: 24px;
+  color: #fff;
+  font-weight: bold;
+  font-size: 12px;
+  background: radial-gradient(circle at 35% 30%, #9cd0ff, #236bc0);
+}
+
+.table-wrap {
+  overflow-x: auto;
+  background: #fff;
+  border: 1px solid #bcc4cf;
+  border-radius: 8px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+th,
+td {
+  text-align: left;
+  padding: 10px 12px;
+  border-bottom: 1px solid #e2e6ec;
+  vertical-align: top;
+}
+
+th {
+  background: linear-gradient(#f8f9fb, #e9edf3);
+  color: #222;
+  font-weight: bold;
+}
+
+tr:last-child td {
+  border-bottom: 0;
+}
+
+code,
+pre {
+  font-family: "Courier New", Courier, monospace;
+  font-size: 12px;
+}
+
+code {
+  background: #eef2f7;
+  padding: 1px 4px;
+  border-radius: 3px;
+}
+
+pre {
+  background: #f5f7fa;
+  border: 1px solid #c8d0db;
+  border-radius: 6px;
+  padding: 12px 14px;
+  overflow-x: auto;
+  line-height: 1.45;
+}
+
+.sha {
+  font-family: "Courier New", Courier, monospace;
+  font-size: 11px;
+  word-break: break-all;
+  color: #444;
+}
+
+.notice-box {
+  background: #fff;
+  border: 1px solid #bcc4cf;
+  border-left: 4px solid #2d6fbd;
+  border-radius: 6px;
+  padding: 12px 16px;
+  margin: 0 auto 20px;
+}
+
+.notes-list {
+  max-width: 740px;
+  margin: 0 auto;
+  background: #fff;
+  border: 1px solid #bcc4cf;
+  border-radius: 8px;
+  padding: 16px 22px 16px 34px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
+}
+
+.notes-list li {
+  margin-bottom: 9px;
+}
+
+.notes-list li:last-child {
+  margin-bottom: 0;
+}
+
+/* Setup guide steps */
+.guide-step {
+  background: #fff;
+  border: 1px solid #bcc4cf;
+  border-radius: 8px;
+  padding: 18px 20px;
+  margin-bottom: 16px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
+}
+
+.guide-step h2 {
+  text-align: left;
+  font-size: 20px;
+  margin: 0 0 8px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.net-table {
+  max-width: 440px;
+  margin: 10px 0;
+}
+
+.center-cta {
+  text-align: center;
+  margin-top: 20px;
+}
+
+/* Footer */
+footer {
+  font-size: 11px;
+  color: #4d5560;
+  text-align: center;
+  padding: 24px 18px 30px;
+  border-top: 1px solid #d5dbe3;
+  background: #fafbfc;
+}
+
+footer p {
+  margin: 5px 0;
+}
+
+@media (max-width: 600px) {
+  .hero h1 {
+    font-size: 32px;
+  }
+
+  .nav a {
+    border: 1px solid #8f96a0;
+    border-radius: 12px;
+    margin: 2px;
+  }
+
+  .nav a:first-child,
+  .nav a:last-child {
+    border-radius: 12px;
+  }
+
+  .prod {
+    padding: 26px 16px;
+  }
+
+  .guide-step {
+    padding: 14px 15px;
+  }
+}

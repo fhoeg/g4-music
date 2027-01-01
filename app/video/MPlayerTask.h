@@ -50,7 +50,10 @@
     int _pid;
 }
 
++ (NSString *)mplayerSupportDirectory;
++ (NSString *)installedMPlayerPath;
 + (NSString *)defaultMPlayerPath;
++ (void)setIgnoreDefaultsMPlayerPath:(BOOL)ignore;
 
 - (id)initWithMPlayerPath:(NSString *)mplayerPath
                       url:(NSString *)url

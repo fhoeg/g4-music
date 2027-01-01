@@ -29,11 +29,14 @@ for a in "$@"; do
     cp "$a" "$tmp/$(safe "$(basename "$a")")"
   fi
 done
-cp "$here/imac/g4drop.sh" "$tmp/g4drop.sh.new"
+cp "$here/imac/g4drop.sh" "$tmp/g4drop.sh"
 chmod 644 "$tmp"/*
+# Upload under temporary names and rename: files that setup.sh put there
+# belong to root and cannot be overwritten, but they can be replaced.
+for p in "$tmp"/*; do mv "$p" "$p.new"; done
 scp -q "$tmp"/* "$host:$drop"/
 # The index tells the iMac what is new (modification time and size).
-ssh "$host" 'cd /var/lib/g4music/drop && mv g4drop.sh.new g4drop.sh && for f in *; do [ "$f" = index.txt ] || stat -c "%Y-%s %n" "$f"; done > .index && mv .index index.txt'
+ssh "$host" 'cd /var/lib/g4music/drop && for f in *.new; do mv -f "$f" "${f%.new}"; done && for f in *; do [ "$f" = index.txt ] || stat -c "%Y-%s %n" "$f"; done > .index && mv .index index.txt'
 sent=""
 for p in "$tmp"/*; do
   [ -e "$p" ] || continue

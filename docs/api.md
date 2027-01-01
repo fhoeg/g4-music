@@ -1,8 +1,9 @@
-# g4-music HTTP API (version 1)
+# Sunflower HTTP API (version 1)
 
 This document specifies the HTTP interface served by `g4-server` behind nginx
 at `http://10.77.0.1:8080`. Both native Mac OS X 10.4 Tiger apps (**G4 Music**
-and **G4 Video**) build on this interface.
+and **G4 Video**) build on this interface. See [docs/developers.md](developers.md)
+for notes on implementing another music backend against this contract.
 
 ## General rules
 
@@ -36,9 +37,10 @@ and **G4 Video**) build on this interface.
 ### 1. `GET /api/status`
 
 Reports server status, login state (`ok`, `signed_out`, `login_required`, or
-`unknown`), account name (if known), active fetch (if running), pause time
-(if paused), cache usage, and installed package versions.  Does not contact
-YouTube.
+`unknown`), account name (if known), `can_save_playlists` (boolean: `true` only
+when signed in with a known account name and `playlist_save = yes`), active
+fetch (if running), pause time (if paused), cache usage, and installed package
+versions.  Does not contact YouTube.
 
 **Example request:**
 
@@ -63,6 +65,8 @@ GET /api/status
 	<integer>1048576000</integer>
 	<key>cached_tracks</key>
 	<integer>3</integer>
+	<key>can_save_playlists</key>
+	<true/>
 	<key>current_fetch</key>
 	<dict>
 		<key>elapsed</key>
@@ -177,10 +181,13 @@ fields (`artist`, `album`, `duration`) are omitted.
 
 ---
 
-### 4. `GET /api/search?q=<query>&kind=<songs|videos|albums|youtube|channels>[&page=<N>]`
+### 4. `GET /api/search?q=<query>&kind=<songs|videos|albums|artists|youtube|channels>[&page=<N>]`
 
-Searches YouTube Music (`songs`, `videos`, `albums`; default `songs`), or
+Searches YouTube Music (`songs`, `videos`, `albums`, `artists`; default `songs`), or
 YouTube without cookies (`youtube` for videos, `channels` for channels).
+`kind=artists` uses the signed-out YouTube Music client and checks the existing
+YouTube pause first.  The Safari `/search` page accepts only `songs`, `videos`,
+and `albums`.
 
 **Example request (YouTube video search, `kind=youtube`):**
 
@@ -365,6 +372,189 @@ GET /api/search?q=Test+Tapes&kind=albums&format=json
 
 Each album's `id` is a `playlistId` that can be passed directly to
 `GET /api/playlist?id=...`.
+
+**Example request (artists):**
+
+```
+GET /api/search?q=Antonio+Vivaldi&kind=artists&format=json
+```
+
+**Example response (artists, HTTP 200):**
+
+```json
+{
+  "artists": [
+    {
+      "id": "UCexampleArtist000000001",
+      "name": "Antonio Vivaldi"
+    }
+  ],
+  "kind": "artists",
+  "ok": true,
+  "query": "Antonio Vivaldi"
+}
+```
+
+---
+
+### 4d. `GET /api/artist?id=<channel_id>[&refresh=1]`
+
+Returns an artist's name, up to 100 top songs (`tracks`), and up to 100 albums
+(`albums`, same fields as album search with `artist` filled in).  Uses the
+signed-out YouTube Music client, checks the existing YouTube pause first, and
+caches results in memory for 10 minutes (`cached` flags on tracks are always
+refreshed against disk).
+
+- `id` (required): valid artist/channel ID matching `UC[A-Za-z0-9_-]{22}`.
+- Makes up to 3 YouTube Music requests (`get_artist`, plus one `get_playlist`
+  request for top songs and `get_artist_albums` for all albums).  If the second
+  or third request fails with anything other than a rate limit (`429`), falls
+  back to the inline top songs / albums returned by `get_artist` without
+  caching the fallback response for 10 minutes.
+- Singles are omitted because they do not carry a playlist ID.
+
+**Example response (JSON, HTTP 200):**
+
+```json
+{
+  "albums": [
+    {
+      "artist": "Antonio Vivaldi",
+      "id": "OLAK5uy_example123",
+      "title": "The Four Seasons",
+      "year": "1725"
+    }
+  ],
+  "id": "UCexampleArtist000000001",
+  "name": "Antonio Vivaldi",
+  "ok": true,
+  "tracks": [
+    {
+      "album": "The Four Seasons",
+      "artist": "Antonio Vivaldi",
+      "cached": false,
+      "duration": 324,
+      "id": "aqz-KE-bpKQ",
+      "playable": true,
+      "title": "Spring"
+    }
+  ]
+}
+```
+
+---
+
+### 4e. `POST /api/match`
+
+Looks up one song for playlist creation without logging song names in nginx
+access logs (`POST` only; parameters are read from the form body, never the
+query string).
+
+- **Parameters (form body):** `artist` (1 to 80 chars, no control chars) and
+  `title` (1 to 120 chars, no control chars).
+- Runs **one** signed-out YouTube Music search (`limit=5`) and matches title,
+  artist (ignoring stopwords such as "the", "trio", "quartet", "orchestra"),
+  playability, duration (`30 s` to `20 min`), and avoids "live", "karaoke",
+  "cover", or "tribute" unless asked for.
+- Cached in memory for **1 hour** (both hits and misses; cache hits do not
+  count against the hourly limit and refresh `cached` against disk).
+- Separate rate limit of **150 uncached lookups per hour**; hitting this cap
+  returns `429` `paused` and stops only lookups (music keeps working).  A real
+  YouTube `429` still triggers the shared one-hour pause.
+
+**Example request:**
+
+```
+POST /api/match?format=json
+Content-Type: application/x-www-form-urlencoded
+
+artist=Antonio+Vivaldi&title=Spring
+```
+
+**Example response (found, HTTP 200):**
+
+```json
+{
+  "found": true,
+  "ok": true,
+  "track": {
+    "album": "The Four Seasons",
+    "artist": "Antonio Vivaldi Orchestra",
+    "cached": false,
+    "duration": 324,
+    "id": "aqz-KE-bpKQ",
+    "playable": true,
+    "title": "Spring"
+  }
+}
+```
+
+**Example response (not found, HTTP 200):**
+
+```json
+{
+  "found": false,
+  "ok": true
+}
+```
+
+---
+
+### 4f. `POST /api/library/create`
+
+The single writing YouTube Music call in Sunflower: creates one **private**
+playlist on the signed-in account.  There are no endpoints to edit, delete,
+like, or make playlists public.
+
+- **Method & header:** `POST` only (other methods return `405 Allow: POST`).
+  Requires a non-empty `X-G4-Client` request header (missing returns `409`
+  `save_refused`, preventing cross-site HTML form submissions).
+- **Parameters (form body only; unknown fields such as `privacy` are rejected
+  with `400` `bad_request`):**
+  - `title` (required): 1 to 100 characters, no `<`, `>`, or control characters.
+  - `ids` (required): comma-separated list of 1 to 100 distinct valid 11-char
+    video IDs (duplicate or malformed IDs are rejected).
+  - `account` (required): account display name confirmed by the user; checked
+    live against YouTube right before writing (mismatch returns `409`
+    `save_refused`).
+  - `request_id` (required): random client token (`[A-Za-z0-9_-]{8,64}`) stored
+    on disk before calling YouTube; replaying the same `request_id` returns the
+    stored outcome (or `502` `save_unknown` if the server restarted mid-write)
+    and never creates a second playlist.
+- **Protections:**
+  - Always passes `privacy_status="PRIVATE"` (hardcoded).
+  - Verifies the client's `onBehalfOfUser` matches the configured
+    `brand_account` before writing (refuses with `409` `save_refused` if
+    missing or mismatched).
+  - Rate limit: **5 saves per hour, 10 per day**, persisted on disk across
+    restarts.  Refused during an active YouTube pause (`429` `paused`).
+  - Off switch: `playlist_save = no` in `/etc/g4music.conf` (default `yes`).
+  - No automatic retry on timeout or unclear response (`502` `save_unknown`).
+  - After creation, reads back the new playlist once to report `saved_count`
+    vs `requested_count` (a read-back failure still counts as a successful
+    save).  Logs record only the outcome and song counts — never titles,
+    song names, or account names.
+
+**Example request:**
+
+```
+POST /api/library/create?format=json
+Content-Type: application/x-www-form-urlencoded
+X-G4-Client: G4Music
+
+title=Baroque+Strings&ids=aqz-KE-bpKQ,DEMOtrack02&account=Demo+User&request_id=9f8e7d6c5b4a3210
+```
+
+**Example response (HTTP 200):**
+
+```json
+{
+  "id": "PLcreated000001",
+  "ok": true,
+  "requested_count": 2,
+  "saved_count": 2
+}
+```
 
 ---
 
@@ -600,7 +790,9 @@ All API errors return `ok: false` and an `error` dictionary with `code` and
 | `bad_request` | 400 (405 wrong method, 413 body > 4 KB) | Invalid ID, search text, parameter, method, or oversized body |
 | `login_required` | 401 | YouTube login expired or missing; run `./setup.sh login` on the Pi |
 | `not_available` | 404 | Track, playlist, or endpoint does not exist / unavailable / geo-blocked |
+| `save_refused` | 409 | Playlist save refused before writing (missing `X-G4-Client`, switched off, account/brand mismatch, or YouTube gated); nothing was created |
 | `paused` | 429 | Rate-limited by YouTube or safety stop hit; message states local `HH:MM` |
+| `save_unknown` | 502 | Timeout, broken response, or restart during playlist save; unclear whether YouTube created it (never retried automatically) |
 | `youtube_changed` | 502 | Unexpected response or missing format; run `sudo /opt/g4music/bin/g4-update` |
 | `offline` | 503 | Pi cannot reach YouTube (or fetch timed out after 10 minutes) |
 | `disk_full` | 507 | Free storage below the safety floor |
@@ -652,3 +844,32 @@ Real YouTube mode (on the Pi, read-only venv, own data dir, signed out):
 ```sh
 /opt/g4music/venv/bin/python3 tests/dev_server.py --real --data-dir ~/g4dev/data --port 8082
 ```
+
+---
+
+## Optional Chat API (`/api/chat/*`)
+
+Served by the separate `g4-chat` service (`127.0.0.1:8082`, user `g4chat`) when
+installed via `./setup.sh chat` and proxied by `/etc/nginx/g4music.d/chat.conf`
+on `10.77.0.1:8080`.
+
+- **Format:** Apple XML property list by default (`?format=json` for testing).
+- **Body limit:** 32 KB (`413` `too_large` above, sized so 4,000 UTF-8 characters
+  with umlauts fit after URL encoding). Chat text is sent only in `POST` bodies,
+  never in query strings, so it never appears in nginx logs.
+- **Message limits:** 1 to 4,000 characters; 6 messages/minute; 150 messages/day;
+  120 s answer timeout; 8,000-character answer cap. Answers are plain text with
+  Markdown and emoji filtered out for Tiger.
+
+| Request | Purpose |
+|---|---|
+| `GET /api/chat/status` | Service state, `boot_id`, `model`, `turns_today`, `daily_limit`, `max_minds`, `voice_installed`, `active_buddies`, `seq` |
+| `GET /api/chat/buddies` (or `/api/chat/minds`) | Configured Minds (`id`, `name`, `status`, `marble`, `voice`, `web_search`, `actions`, `thinking`, `builtin`, and `instructions` for user Minds) |
+| `POST /api/chat/minds/create` (`name`, `status`, `instructions`, `marble`, `web_search`, `actions`, `voice`) | Creates a user Mind (max 12 total; `actions` defaults to `false`; server generates `m_<8hex>` ID; fixed locked agent template under `/var/lib/g4chat/workspace`) |
+| `POST /api/chat/minds/update` (`id`, `name`, `status`, `instructions`, `marble`, `web_search`, `actions`, `voice`) | Updates a user Mind and clears its stored conversation ID so changes take effect immediately (`403` on built-ins, `409` while answering) |
+| `POST /api/chat/minds/delete` (`id`) | Deletes a user Mind along with its history, `agy` transcript, and agent file (`403` on built-ins) |
+| `GET /api/chat/history?buddy=<id>` | Last 100 messages for `<id>`, `thinking`, `boot_id`, and current `seq` |
+| `POST /api/chat/send` (`buddy`, `text`, optional `state`) | Starts an answer. Optional `state` JSON (`state`, `title`, `artist`, `volume`, and optional bounded `playlists`, `selected_playlist`, `last_playlist`; long titles/artists/names are truncated rather than rejected) is forwarded only when the Mind has `actions: true`. Returns `409` (`busy`) if that Mind is still answering, `400` on unknown Mind or invalid text/state, `429` on per-minute or daily limit |
+| `GET /api/chat/wait?since=<N>` | Long-polls up to 10 s and returns immediately when events arrive (`delta`, `searching`, `done` with optional `action_note`, `action`, `error`) for any Mind |
+| `POST /api/chat/stop` (`buddy`) | Stops an active answer for `<id>` (keeping partial text) |
+| `POST /api/chat/reset` (`buddy`) | Stops any active answer, closes the Mind's process, deletes its history, and removes its saved `agy` transcript |

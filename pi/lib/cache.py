@@ -8,7 +8,7 @@ Standard library only.  Rules:
 - Oldest "last wanted" goes first; current/queued songs and songs wanted
   within the last hour are never deleted.
 - "Last wanted" is the modification time of <ID>.json, so the audio file
-  never changes during playback.  Step 1 files without .json stay valid.
+  never changes during playback.  Legacy files without .json stay valid.
 """
 
 import json
@@ -168,7 +168,7 @@ class CacheManager(object):
             except (OSError, ValueError):
                 meta = {}
         else:
-            # Step 1 file without .json: derive what we can from .m3u.
+            # Legacy file without .json: derive what we can from .m3u.
             title, dur = _read_m3u_fallback(self.m3u_path(video_id))
             meta = {"id": video_id}
             if title:

@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Felix
+#
+# systemd unit for g4-chat (optional AI chat service).
+# Installed to /etc/systemd/system/g4-chat.service by ./setup.sh chat.
+
+[Unit]
+Description=g4chat: AI chat assistant service for PowerPC Macs
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=g4chat
+Group=g4chat
+Environment=HOME=/home/g4chat
+Environment=AGY_CLI_DISABLE_AUTO_UPDATE=1
+EnvironmentFile=-/etc/g4chat.env
+ExecStart=/usr/bin/python3 /opt/g4music/bin/g4-chat
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateTmp=yes
+ProtectHome=tmpfs
+BindPaths=/home/g4chat
+ReadWritePaths=/var/lib/g4chat /home/g4chat
+InaccessiblePaths=/var/lib/g4music
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+TasksMax=256
+MemoryMax=1G
+OOMPolicy=continue
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -753,16 +753,16 @@ int main(int argc, const char *argv[]) {
               "U9: Down arrow adjusts volume in full screen");
         check([player volume] < volBefore, "U9: FS volume decreased");
 
-        /* B1: clicking the full-screen exit button itself exits cleanly (autoreleased window) */
+        /* Clicking the full-screen exit button itself exits cleanly (autoreleased window) */
         {
             NSAutoreleasePool *clickPool = [[NSAutoreleasePool alloc] init];
             [[ctrl fsExitButton] performClick:nil];
             check(![ctrl isFullScreen] && [ctrl fullScreenWindow] == nil,
-                  "B1: clicking fsExitButton exits full screen safely");
+                  "clicking fsExitButton exits full screen safely");
             [clickPool release];
         }
         check(![ctrl isFullScreen] && ![ctrl isCursorHidden],
-              "B1: autorelease pool drain after fsExitButton click succeeds");
+              "autorelease pool drain after fsExitButton click succeeds");
 
         /* Re-enter full screen and verify Esc exits */
         check([ctrl handleKeyEvent:makeKeyEvent(@"f", 0, [ctrl window])],
@@ -1080,6 +1080,31 @@ int main(int argc, const char *argv[]) {
         check(!isProcessAlive(finalPid), "no MPlayer remains after stop");
     }
 
+    /* 11b. Remote IPC command validation (ignores invalid/spoofed commands) */
+    {
+        BOOL handled;
+
+        handled = [ctrl handleRemoteCommandDictionary:
+            [NSDictionary dictionaryWithObjectsAndKeys:@"music_play", @"action", @"Bach", @"query", nil]];
+        check(!handled, "G4 Video ignores non-video_search action");
+        handled = [ctrl handleRemoteCommandDictionary:
+            [NSDictionary dictionaryWithObjectsAndKeys:
+                @"video_search", @"action", @"ok", @"query", @"bad", @"extra", nil]];
+        check(!handled, "G4 Video ignores extra keys");
+        handled = [ctrl handleRemoteCommandDictionary:
+            [NSDictionary dictionaryWithObjectsAndKeys:
+                @"video_search", @"action", @"   ", @"query", nil]];
+        check(!handled, "G4 Video ignores blank query");
+        handled = [ctrl handleRemoteCommandDictionary:
+            [NSDictionary dictionaryWithObjectsAndKeys:
+                @"video_search", @"action", @"Retro Mac", @"query", nil]];
+        check(handled, "G4 Video accepts valid video_search command");
+        /* this query has a different number of results in the fake server */
+        check(waitForCondition(5.0, predVideosCount3, ctrl)
+              || ([[ctrl videos] count] > 0 && ![[ctrl videoList] isLoading]),
+              "valid video_search populates video results");
+    }
+
     /* 12. U17: Log contains perf measurement line + IDs and NO titles or search texts */
     {
         NSString *logText = [NSString stringWithContentsOfFile:logPath
@@ -1102,6 +1127,111 @@ int main(int argc, const char *argv[]) {
               "U17: log contains no channel search text");
         check([logText rangeOfString:@"stopped_server_query"].location == NSNotFound,
               "U17: log contains no search query text");
+    }
+
+    /* 13. S7 & S8: On-demand MPlayer search order, prompt, async install, error, cancel */
+    {
+        NSString *supportDir = [tmpDir stringByAppendingPathComponent:@"MPSupportTest"];
+        NSString *installedBin = [supportDir stringByAppendingPathComponent:
+            @"mplayer.app/Contents/MacOS/mplayer"];
+        NSString *okScript = [tmpDir stringByAppendingPathComponent:@"fake_get_ok.sh"];
+        NSString *errScript = [tmpDir stringByAppendingPathComponent:@"fake_get_err.sh"];
+        NSString *slowScript = [tmpDir stringByAppendingPathComponent:@"fake_get_slow.sh"];
+        NSString *savedOverride = [[defaults stringForKey:@"MPlayerPath"] copy];
+
+        /* S8: When MPlayer is already set/bundled, controller never prompts */
+        check([ctrl hasUsableMPlayer], "S8: existing MPlayer detected as usable");
+        check([ctrl mplayerPromptCount] == 0, "S8: zero prompts when MPlayer already present");
+
+        /* Ignore CLI -MPlayerPath override and point MPlayerSupportDir to empty test dir */
+        [MPlayerTask setIgnoreDefaultsMPlayerPath:YES];
+        [defaults setObject:supportDir forKey:@"MPlayerSupportDir"];
+        [player setMPlayerPath:nil];
+        check(![ctrl hasUsableMPlayer], "S7: missing MPlayer detected when override & support empty");
+        check([MPlayerTask defaultMPlayerPath] == nil, "S7: defaultMPlayerPath nil when missing");
+
+        /* "Not Now" declines cleanly without installing */
+        [ctrl setTestMPlayerPromptChoice:0];
+        [ctrl playRowAtIndex:0];
+        check([ctrl mplayerPromptCount] == 1, "S7: playing without MPlayer prompts user");
+        check(![ctrl isGettingMPlayer], "S7: Not Now does not start download");
+
+        /* Write imitation helper scripts for error, cancel, and success */
+        [[NSString stringWithFormat:
+            @"#!/bin/sh\n"
+            @"echo 'STAGE downloading'\n"
+            @"echo 'ERROR PI_UNREACHABLE Could not reach the Raspberry Pi.'\n"
+            @"exit 1\n"]
+            writeToFile:errScript atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+        [[NSString stringWithFormat:
+            @"#!/bin/sh\n"
+            @"echo 'STAGE downloading'\n"
+            @"sleep 5 &\n"
+            @"wait $!\n"
+            @"exit 1\n"]
+            writeToFile:slowScript atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+        [[NSString stringWithFormat:
+            @"#!/bin/sh\n"
+            @"dest=\"$2\"\n"
+            @"echo 'STAGE downloading'\n"
+            @"echo 'STAGE verifying'\n"
+            @"mkdir -p \"$dest/mplayer.app/Contents/MacOS\"\n"
+            @"cp \"%@\" \"$dest/mplayer.app/Contents/MacOS/mplayer\"\n"
+            @"chmod 0755 \"$dest/mplayer.app/Contents/MacOS/mplayer\"\n"
+            @"echo \"OK $dest/mplayer.app/Contents/MacOS/mplayer\"\n"
+            @"exit 0\n",
+            mplayerPath]
+            writeToFile:okScript atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+
+        /* Error scenario (Pi unreachable) */
+        [defaults setObject:errScript forKey:@"GetMPlayerScript"];
+        [ctrl setTestMPlayerPromptChoice:1];
+        [ctrl promptForMPlayerWithPendingVideo:nil];
+        {
+            NSDate *dl = [NSDate dateWithTimeIntervalSinceNow:3.0];
+            while ([dl timeIntervalSinceNow] > 0.0 && [ctrl isGettingMPlayer]) {
+                pumpRunLoop(0.02);
+            }
+        }
+        check(![ctrl isGettingMPlayer], "S7: error finishes cleanly");
+        check([[ctrl lastMPlayerErrorCode] isEqualToString:@"PI_UNREACHABLE"],
+              "S7: error code captured (PI_UNREACHABLE)");
+        check([[ctrl statusMessage] rangeOfString:@"Raspberry Pi"].location != NSNotFound,
+              "S7: error status shown in window");
+
+        /* Cancel scenario (async: does not freeze main window, cancels cleanly) */
+        [defaults setObject:slowScript forKey:@"GetMPlayerScript"];
+        [ctrl promptForMPlayerWithPendingVideo:nil];
+        check([ctrl isGettingMPlayer], "S7: slow download runs asynchronously");
+        check([ctrl mplayerProgressWindow] != nil && [[ctrl mplayerProgressWindow] isVisible],
+              "S7: progress window visible during download");
+        pumpRunLoop(0.15);
+        [ctrl cancelGettingMPlayer:nil];
+        check(![ctrl isGettingMPlayer], "S7: cancel stops installer immediately");
+        check([ctrl mplayerProgressWindow] == nil, "S7: progress window closed on cancel");
+
+        /* Success scenario: installs into Application Support and defaultMPlayerPath finds it */
+        [defaults setObject:okScript forKey:@"GetMPlayerScript"];
+        [ctrl promptForMPlayerWithPendingVideo:nil];
+        {
+            NSDate *dl = [NSDate dateWithTimeIntervalSinceNow:3.0];
+            while ([dl timeIntervalSinceNow] > 0.0 && [ctrl isGettingMPlayer]) {
+                pumpRunLoop(0.02);
+            }
+        }
+        check(![ctrl isGettingMPlayer], "S7: install finished");
+        check([[MPlayerTask defaultMPlayerPath] isEqualToString:installedBin],
+              "S7: defaultMPlayerPath finds installed Application Support mplayer.app");
+        check([ctrl hasUsableMPlayer], "S7: controller recognizes newly installed MPlayer");
+
+        /* Restore defaults */
+        [MPlayerTask setIgnoreDefaultsMPlayerPath:NO];
+        [defaults removeObjectForKey:@"GetMPlayerScript"];
+        [defaults removeObjectForKey:@"MPlayerSupportDir"];
+        if (savedOverride != nil) {
+            [savedOverride release];
+        }
+        [ctrl setTestMPlayerPromptChoice:-1];
     }
 
     [player stop];

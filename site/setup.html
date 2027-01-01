@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Setup Guide — Sunflower for PowerPC Macs with Tiger</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <nav class="nav" aria-label="Main navigation">
+    <div class="nav-pills">
+      <a href="index.html">Sunflower</a>
+      <a href="index.html#music">G4 Music</a>
+      <a href="index.html#video">G4 Video</a>
+      <a href="index.html#chat">G4 Chat</a>
+      <a href="index.html#download">Download</a>
+      <a class="on" href="setup.html" aria-current="page">Setup</a>
+      <a href="https://github.com/fhoeg/sunflower/blob/v2.0/docs/developers.md">Developers</a>
+    </div>
+  </nav>
+
+  <main>
+    <header class="hero hero-compact">
+      <div class="flower" aria-hidden="true"></div>
+      <h1>Set up Sunflower</h1>
+      <p class="tagline">From a blank SD card to playing music, video, and chat on your PowerPC Mac — no Terminal or Xcode required on the Mac.</p>
+    </header>
+
+    <section class="band band-tint">
+      <div class="in">
+        <div class="guide-step" id="step-1">
+          <h2><span class="step-num">1</span> Prepare the Raspberry Pi SD card</h2>
+          <p>Use a <strong>dedicated SD card</strong> (at least 8 GB, with 3 GB free) for a Raspberry Pi 3, 4, or 5. Flash <strong>Raspberry Pi OS Lite (64-bit)</strong> (Debian 13 / trixie) using Raspberry Pi Imager. In Imager's OS customisation settings, configure:</p>
+          <ul>
+            <li>Host name, user name, and password</li>
+            <li>Your Wi-Fi network and Wi-Fi country</li>
+            <li>SSH enabled (add your SSH public key if you have one)</li>
+          </ul>
+          <p>Boot the Pi on Wi-Fi <strong>with the Mac Ethernet cable unplugged</strong>, then connect to it over SSH from your regular computer or phone.</p>
+        </div>
+
+        <div class="guide-step" id="step-2">
+          <h2><span class="step-num">2</span> Install Sunflower on the Pi</h2>
+          <p>In your SSH session on the Pi, run:</p>
+          <pre><code>sudo apt update &amp;&amp; sudo apt install -y git &amp;&amp; git clone https://github.com/fhoeg/sunflower.git &amp;&amp; cd sunflower &amp;&amp; ./setup.sh</code></pre>
+          <p>Run <code>./setup.sh</code> as your normal user (it calls <code>sudo</code> when needed). It checks the system first, asks a few questions with detected defaults, configures the isolated Ethernet port (<code>10.77.0.1/24</code>), and applies the firewall and optional key-only SSH behind a <strong>3-minute lockout guard</strong> — open a second SSH terminal to confirm you can still log in before typing <code>yes</code>.</p>
+          <p>During setup, the Pi also downloads the three Mac disk images from GitHub Releases and the original MPlayer disk image, checks their SHA-256 checksums, and places them in <code>/var/lib/g4music/drop/</code>.</p>
+        </div>
+
+        <div class="guide-step" id="step-3">
+          <h2><span class="step-num">3</span> Optional: Sign in to YouTube Music</h2>
+          <p>You can skip this step if you only want YouTube video playback and signed-out music search (128 kbps). To see your own playlists — and get 256 kbps AAC audio if you have YouTube Premium — sign in using <strong>Firefox on a second computer</strong> (macOS or Linux with Python 3.9+ and a clone of the repo):</p>
+          <pre><code>./tools/login &lt;user&gt;@&lt;pi-address&gt;</code></pre>
+          <p>This opens a temporary Firefox profile at YouTube. Sign in (and switch to your brand account channel if your playlists live there), then quit Firefox completely without signing out. The script sends only YouTube cookies over SSH to the Pi and deletes the temporary profile. Then finish the prompt in <code>./setup.sh</code> (or run <code>./setup.sh login</code> on the Pi).</p>
+          <p>Manual cookie export and brand account ID instructions are in <a href="https://github.com/fhoeg/sunflower/blob/v2.0/docs/login.md">docs/login.md</a>.</p>
+        </div>
+
+        <div class="guide-step" id="step-4">
+          <h2><span class="step-num">4</span> Set the Mac's network and plug in the cable</h2>
+          <p>On your PowerPC Mac (Mac OS X 10.4.11 Tiger), open <strong>System Preferences → Network</strong>, create a new Location with <strong>Built-in Ethernet</strong> only, and enter:</p>
+          <div class="table-wrap net-table">
+            <table>
+              <tbody>
+                <tr><th>Configure IPv4</th><td>Manually</td></tr>
+                <tr><th>IP Address</th><td><code>10.77.0.2</code></td></tr>
+                <tr><th>Subnet Mask</th><td><code>255.255.255.0</code></td></tr>
+                <tr><th>Router</th><td><em>(leave empty)</em></td></tr>
+                <tr><th>DNS Servers</th><td><em>(leave empty)</em></td></tr>
+                <tr><th>IPv6</th><td>Off</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>Click <strong>Apply Now</strong> and connect an Ethernet cable directly between the Mac and the Raspberry Pi.</p>
+        </div>
+
+        <div class="guide-step" id="step-5">
+          <h2><span class="step-num">5</span> Install the apps on the Mac</h2>
+          <ol>
+            <li>Open <strong>Safari</strong> on the Mac and go to <code>http://10.77.0.1:8080/</code>.</li>
+            <li>Click <strong>Get the apps</strong> (which opens <code>/drop/apps/</code>).</li>
+            <li>Download the three <code>.dmg</code> files, open each one, and drag <strong>G4 Music</strong>, <strong>G4 Video</strong>, and <strong>G4 Chat</strong> into your <strong>Applications</strong> folder.</li>
+          </ol>
+          <p>Prefer a USB stick? Download the disk images from the <a href="index.html#download">Download section</a> on another computer and copy them to the Mac.</p>
+        </div>
+
+        <div class="guide-step" id="step-6">
+          <h2><span class="step-num">6</span> Get MPlayer for G4 Video</h2>
+          <p>Open <strong>G4 Video</strong>. On first launch (or when you play your first video), it tells you that it needs MPlayer (18 MB) and offers to fetch it from your Raspberry Pi. Click <strong>Get MPlayer</strong>. G4 Video downloads <code>MPlayer-OSX-Extended_rev8.dmg</code> over the Ethernet cable, checks its SHA-1 checksums, and installs <code>mplayer.app</code> into <code>~/Library/Application Support/G4 Video/</code>.</p>
+        </div>
+
+        <div class="guide-step" id="step-7">
+          <h2><span class="step-num">7</span> Optional: Enable G4 Chat</h2>
+          <p>On the Pi, run:</p>
+          <pre><code>cd ~/sunflower &amp;&amp; ./setup.sh chat</code></pre>
+          <p>This creates the isolated <code>g4chat</code> service user, installs Google's Antigravity CLI (<code>agy</code>), guides you through signing in with your personal Google account (<code>agy login --no-browser</code>), runs a live security lock test, and enables the chat service without changing the firewall.</p>
+          <p>Want to plug in another AI provider instead of Google? See the <a href="https://github.com/fhoeg/sunflower/blob/v2.0/docs/developers.md">Developer Guide</a>.</p>
+        </div>
+
+        <div class="guide-step" id="troubleshooting">
+          <h2>If it doesn't work</h2>
+          <ul>
+            <li><strong>Safari cannot open <code>http://10.77.0.1:8080/</code>:</strong> Check the Ethernet cable, confirm the Mac's IP is <code>10.77.0.2</code> with subnet mask <code>255.255.255.0</code> and empty Router/DNS, and run <code>./setup.sh check</code> on the Pi.</li>
+            <li><strong>YouTube search or playback stops working later:</strong> YouTube changes its web APIs often. On the Pi, update the extractors first:
+              <pre><code>sudo /opt/g4music/bin/g4-update</code></pre>
+              (Rolls back automatically if checks fail; manual rollback: <code>sudo /opt/g4music/bin/g4-update --rollback</code>.) To update Sunflower itself, run <code>cd ~/sunflower &amp;&amp; git pull &amp;&amp; ./setup.sh update</code>.
+            </li>
+            <li><strong>Login expired:</strong> Re-run <code>./tools/login &lt;user&gt;@&lt;pi-address&gt;</code> on your regular computer (or <code>./setup.sh login</code> on the Pi).</li>
+            <li><strong>G4 Video says MPlayer is missing on the Pi:</strong> Run <code>cd ~/sunflower &amp;&amp; ./setup.sh update</code> on the Pi while it has internet access so it downloads <code>MPlayer-OSX-Extended_rev8.dmg</code> into <code>/var/lib/g4music/drop/</code>.</li>
+            <li><strong>Changed router and SSH is blocked:</strong> Connect with a keyboard and screen at the Pi, or over IPv6 link-local (<code>ssh &lt;user&gt;@&lt;hostname&gt;.local</code>), and run <code>./setup.sh network</code>.</li>
+          </ul>
+        </div>
+
+        <div class="guide-step" id="build-from-source">
+          <h2>Building from source (optional)</h2>
+          <p>If you want to compile the apps yourself on the Mac instead of using the prebuilt disk images, install <strong>Xcode 2.5</strong> on Mac OS X 10.4.11 Tiger, connect the Ethernet cable, and run in Terminal on the Mac:</p>
+          <pre><code>curl -O http://10.77.0.1:8080/drop/g4build.sh
+sh g4build.sh
+sh g4build.sh video
+sh g4build.sh chat</code></pre>
+          <p>See the <a href="https://github.com/fhoeg/sunflower/blob/v2.0/README.md">README</a> and <a href="https://github.com/fhoeg/sunflower/blob/v2.0/docs/design.md">Design Notes</a> for full details.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <p>
+      <a href="index.html">Back to Sunflower</a>
+      &nbsp;·&nbsp;
+      <a href="https://github.com/fhoeg/sunflower">Source on GitHub</a>
+      &nbsp;·&nbsp;
+      <a href="https://github.com/fhoeg/sunflower/blob/v2.0/LICENSE">GPL-2.0-or-later License</a>
+      &nbsp;·&nbsp;
+      <a href="https://github.com/fhoeg/sunflower/blob/v2.0/docs/developers.md">Developer Guide</a>
+    </p>
+    <p><strong>Not affiliated with Apple, Google or YouTube.</strong> Shared as is, without warranty.</p>
+  </footer>
+</body>
+</html>

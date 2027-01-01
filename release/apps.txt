@@ -1,0 +1,6 @@
+# Prebuilt PowerPC Mac OS X 10.4 Tiger disk images for Sunflower v2.0.
+# Format: <filename> <size_bytes> <sha256> <url>
+# Update size_bytes and sha256 after building the release disk images on the iMac.
+G4-Music-1.2.0.dmg 141977 2054f13b09032f1b67eab8ae49267c9cde79daa03ed60e38f8774c58bc288c69 https://github.com/fhoeg/sunflower/releases/download/v2.0/G4-Music-1.2.0.dmg
+G4-Video-1.1.0.dmg 140164 b55df2de911f69c1c1c639bd07678bd4b078a714aa46e47042afe6f72014ec03 https://github.com/fhoeg/sunflower/releases/download/v2.0/G4-Video-1.1.0.dmg
+G4-Chat-1.1.0.dmg 3343761 161e012e72da9c50034eafede5c8c08aeb9b05501c8d9fecaf64ddcf138c205b https://github.com/fhoeg/sunflower/releases/download/v2.0/G4-Chat-1.1.0.dmg

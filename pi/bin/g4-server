@@ -9,7 +9,10 @@ Serves:
     GET  /api/status
     GET  /api/playlists[?refresh=1]
     GET  /api/playlist?id=...[&refresh=1]
-    GET  /api/search?q=...[&kind=songs|videos|albums]
+    GET  /api/search?q=...[&kind=songs|videos|albums|artists]
+    GET  /api/artist?id=UC...[&refresh=1]
+    POST /api/match     (body: artist=...&title=...)
+    POST /api/library/create (body: title=...&ids=...&account=...&request_id=...)
     POST /api/prepare   (body: id=...&next=...)
     GET  /api/track?id=...
 
@@ -42,6 +45,7 @@ import execenv  # noqa: E402
 import fetchqueue  # noqa: E402
 import ids  # noqa: E402
 import layout  # noqa: E402
+import librarysave  # noqa: E402
 import pages  # noqa: E402
 import videosearch  # noqa: E402
 import videostream  # noqa: E402
@@ -121,23 +125,34 @@ class G4App(object):
 
     def __init__(self, cfg, data_service, cache_mgr, queue,
                  versions=None, serve_media=False, log_fn=None,
-                 video_search=None, video_stream=None):
+                 video_search=None, video_stream=None, library_save=None):
         self.config = cfg
         self.data = data_service
         self.cache = cache_mgr
         self.queue = queue
         self.video_search = video_search
         self.video_stream = video_stream
+        self.library_save = library_save
         self.versions = dict(versions or detect_versions())
         self.serve_media = bool(serve_media)
         self.log = log_fn or _log
 
     def status_payload(self):
         login_state, account_name = self.data.get_login_info()
+        can_save = bool(
+            self.library_save is not None
+            and self.library_save.enabled
+            and not getattr(self.library_save, "state_damaged", False)
+            and self.config.playlist_save
+            and not getattr(self.data, "allow_signed_out", False)
+            and login_state == "ok"
+            and bool(account_name)
+        )
         payload = {
             "ok": True,
             "api_version": API_VERSION,
             "login": login_state,
+            "can_save_playlists": can_save,
             "cache_bytes": self.cache.total_bytes(),
             "cache_limit_bytes": self.config.cache_limit_bytes,
             "cached_tracks": self.cache.track_count(),
@@ -243,13 +258,13 @@ def make_handler_class(app):
         def do_OPTIONS(self):
             path, qs = self._parse_query()
             fmt = self._api_format(qs) or "plist"
-            allowed = ("POST",) if path in ("/api/prepare", "/api/stream") else ("GET",)
+            allowed = ("POST",) if path in ("/api/prepare", "/api/stream", "/api/match", "/api/library/create") else ("GET",)
             self._method_not_allowed(allowed, path.startswith("/api/"), fmt)
 
         def do_PUT(self):
             path, qs = self._parse_query()
             fmt = self._api_format(qs) or "plist"
-            allowed = ("POST",) if path in ("/api/prepare", "/api/stream") else ("GET",)
+            allowed = ("POST",) if path in ("/api/prepare", "/api/stream", "/api/match", "/api/library/create") else ("GET",)
             self._method_not_allowed(allowed, path.startswith("/api/"), fmt)
 
         def do_DELETE(self):
@@ -314,10 +329,10 @@ def make_handler_class(app):
 
         def do_POST(self):
             path, qs = self._parse_query()
-            if path not in ("/api/prepare", "/api/stream"):
+            if path not in ("/api/prepare", "/api/stream", "/api/match", "/api/library/create"):
                 if (path in ("/", "/playlist", "/search", "/play",
                              "/api/status", "/api/playlists", "/api/playlist",
-                             "/api/search", "/api/track",
+                             "/api/search", "/api/artist", "/api/track",
                              "/api/channel", "/api/thumbs")
                         or path.startswith("/stream/")):
                     fmt = self._api_format(qs) or "plist"
@@ -342,6 +357,14 @@ def make_handler_class(app):
 
             if path == "/api/stream":
                 self._handle_api_stream(form, qs, fmt)
+                return
+
+            if path == "/api/match":
+                self._handle_api_match(form, fmt)
+                return
+
+            if path == "/api/library/create":
+                self._handle_api_library_create(form, qs, fmt)
                 return
 
             vid = self._q1(form, "id") or self._q1(qs, "id")
@@ -376,6 +399,67 @@ def make_handler_class(app):
                 return
 
             self._send_api(200, {"ok": True, "tracks": states}, fmt=fmt)
+
+        def _handle_api_match(self, form, fmt):
+            # Read artist and title strictly from the POST body (never query string).
+            artist = self._q1(form, "artist")
+            title = self._q1(form, "title")
+            try:
+                res = app.data.match_song(
+                    artist, title, cached_ids=app.cache.cached_ids())
+            except ytdata.YtDataError as exc:
+                app.log("error code=%s route=/api/match" % exc.code)
+                self._send_api_error(exc.code, exc.message, fmt=fmt)
+                return
+            except Exception:
+                app.log("error code=internal route=/api/match")
+                self._send_api_error("internal", fmt=fmt)
+                return
+            payload = {"ok": True, "found": bool(res.get("found"))}
+            if payload["found"] and res.get("track") is not None:
+                payload["track"] = res["track"]
+            self._send_api(200, payload, fmt=fmt)
+
+        def _handle_api_library_create(self, form, qs, fmt):
+            # Refuse requests without X-G4-Client header (not from a web page).
+            client_hdr = (self.headers.get("X-G4-Client") or "").strip()
+            if not client_hdr:
+                app.log("error code=save_refused route=/api/library/create reason=missing_header")
+                self._send_api_error(
+                    "save_refused",
+                    "Missing X-G4-Client header; nothing was created.",
+                    fmt=fmt,
+                )
+                return
+            # Refuse unexpected query parameters (only optional format= is allowed).
+            extra_qs = set(qs.keys()) - {"format"}
+            if extra_qs:
+                self._send_api_error(
+                    "bad_request",
+                    "Unexpected query parameter.",
+                    fmt=fmt,
+                )
+                return
+            if app.library_save is None:
+                self._send_api_error(
+                    "save_refused",
+                    "Saving playlists to YouTube Music is not available.",
+                    fmt=fmt,
+                )
+                return
+            try:
+                title, video_ids, account, req_id = librarysave.validate_create_params(form)
+                res = app.library_save.create_playlist(
+                    title, video_ids, account, req_id)
+            except ytdata.YtDataError as exc:
+                app.log("error code=%s route=/api/library/create" % exc.code)
+                self._send_api_error(exc.code, exc.message, fmt=fmt)
+                return
+            except Exception:
+                app.log("error code=save_unknown route=/api/library/create")
+                self._send_api_error("save_unknown", fmt=fmt)
+                return
+            self._send_api(200, res, fmt=fmt)
 
         def _handle_api_stream(self, form, qs, fmt):
             if app.video_stream is None:
@@ -454,7 +538,7 @@ def make_handler_class(app):
         def do_GET(self):
             path, qs = self._parse_query()
             try:
-                if path in ("/api/prepare", "/api/stream"):
+                if path in ("/api/prepare", "/api/stream", "/api/match", "/api/library/create"):
                     fmt = self._api_format(qs) or "plist"
                     self._method_not_allowed(("POST",), True, fmt)
                 elif path == "/api/status":
@@ -465,6 +549,8 @@ def make_handler_class(app):
                     self._handle_api_playlist(qs)
                 elif path == "/api/search":
                     self._handle_api_search(qs)
+                elif path == "/api/artist":
+                    self._handle_api_artist(qs)
                 elif path == "/api/channel":
                     self._handle_api_channel(qs)
                 elif path == "/api/thumbs":
@@ -617,7 +703,7 @@ def make_handler_class(app):
             if kind not in ytdata.VALID_SEARCH_KINDS:
                 self._send_api_error(
                     "bad_request",
-                    "Invalid kind (expected songs, videos, albums, youtube, or channels).",
+                    "Invalid kind (expected songs, videos, albums, artists, youtube, or channels).",
                     fmt=fmt,
                 )
                 return
@@ -631,9 +717,40 @@ def make_handler_class(app):
             payload = {"ok": True, "query": q, "kind": kind}
             if kind == "albums":
                 payload["albums"] = results
+            elif kind == "artists":
+                payload["artists"] = results
             else:
                 payload["tracks"] = results
             self._send_api(200, payload, fmt=fmt)
+
+        def _handle_api_artist(self, qs):
+            fmt = self._api_format(qs)
+            if fmt is None:
+                self._send_api_error("bad_request", "Invalid format parameter.")
+                return
+            raw_id = self._q1(qs, "id")
+            try:
+                aid = ids.parse_channel_id(raw_id)
+            except ids.ChannelIdError:
+                self._send_api_error("bad_request", "Invalid artist ID.",
+                                     fmt=fmt)
+                return
+            refresh = self._q1(qs, "refresh") == "1"
+            try:
+                artist = app.data.get_artist(
+                    aid, refresh=refresh, cached_ids=app.cache.cached_ids())
+            except ytdata.YtDataError as exc:
+                app.log("error code=%s route=/api/artist id=%s"
+                        % (exc.code, aid))
+                self._send_api_error(exc.code, exc.message, fmt=fmt)
+                return
+            self._send_api(200, {
+                "ok": True,
+                "id": artist["id"],
+                "name": artist["name"],
+                "tracks": artist["tracks"],
+                "albums": artist["albums"],
+            }, fmt=fmt)
 
         def _handle_api_channel(self, qs):
             fmt = self._api_format(qs)
@@ -772,7 +889,7 @@ def make_handler_class(app):
             raw_q = self._q1(qs, "q")
             kind = self._q1(qs, "kind", "songs")
             _, account_name = app.data.get_login_info()
-            if kind not in ytdata.VALID_SEARCH_KINDS:
+            if kind not in pages.VALID_SEARCH_KINDS:
                 self._send_html(400, pages.render_search(
                     "", "songs", [], account_name=account_name,
                     error={"code": "bad_request",
@@ -1028,11 +1145,19 @@ def build_app(cfg=None, allow_signed_out=False, serve_media=False):
     video_search._on_rate_limited = _pause_both
     video_search._pause_check = _any_paused_until
 
+    library_save = librarysave.LibrarySaveService(
+        data_service=data_svc,
+        state_path=os.path.join(layout.WORK_DIR, "library-save-state.json"),
+        enabled=bool(cfg.playlist_save),
+        log_fn=_log,
+    )
+
     return G4App(
         cfg, data_svc, cache_mgr, queue,
         serve_media=serve_media,
         video_search=video_search,
         video_stream=video_stream,
+        library_save=library_save,
     )
 
 

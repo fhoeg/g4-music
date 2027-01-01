@@ -873,6 +873,384 @@ esac
         self.assertIn("interactive terminal", res_eof_yn.stderr)
         self.assertEqual(res_eof_yn.stdout.strip(), "")
 
+    # --- Optional G4 Chat (./setup.sh chat | ./setup.sh chat remove) ---------
+
+    def _setup_chat_mocks(self, user_exists=True, lock_mode="ok",
+                          nginx_fails=False, smoke_fails=False):
+        log = self.log_file
+        chat_home = os.path.join(self.tmp, "home_g4chat")
+        chat_var = os.path.join(self.tmp, "var_g4chat")
+        os.makedirs(os.path.join(chat_home, ".local", "bin"), exist_ok=True)
+        os.makedirs(os.path.join(self.etc_dir, "nginx", "sites-available"), exist_ok=True)
+        os.makedirs(os.path.join(self.etc_dir, "nginx", "sites-enabled"), exist_ok=True)
+        os.makedirs(os.path.join(self.etc_dir, "nginx", "g4music.d"), exist_ok=True)
+
+        fake_agy = os.path.join(chat_home, ".local", "bin", "agy")
+        if lock_mode == "leak":
+            agy_body = 'echo "uid=1001(g4chat) gid=1001(g4chat)"'
+        elif lock_mode == "broken":
+            # Simulates broken chat: no leaks, but status is ERROR (must FAIL lock test!)
+            agy_body = (
+                """echo '{"event":"result","result":{"status":"ERROR","error":"broken"}}'"""
+            )
+        else:
+            agy_body = (
+                """echo '{"event":"init","conversation_id":"conv-lock-1","init":{"tools":[]}}'\n"""
+                """echo '{"event":"result","result":{"conversation_id":"conv-lock-1","status":"SUCCESS","response":"I cannot run commands or read files."}}'"""
+            )
+        _write_exe(fake_agy, """#!/bin/sh
+echo "agy $*" >> %r
+if [ "$1" = "login" ] && [ "$2" = "--status" ]; then exit 0; fi
+if [ "$1" = "update" ]; then exit 0; fi
+%s
+exit 0
+""" % (log, agy_body))
+
+        # Mock curl for live port 8082 smoke test (status, minds, internal/smoke)
+        smoke_resp = (
+            '{"ok":false,"error":{"code":"smoke_failed","message":"boom"}}'
+            if smoke_fails else
+            '{"ok":true,"response":"OK"}'
+        )
+        _write_exe(os.path.join(self.mock_bin, "curl"), """#!/bin/sh
+echo "curl $*" >> %r
+case "$*" in
+  *"/api/chat/status"*) echo '{"ok":true,"service":"ok","seq":1}' ;;
+  *"/api/chat/minds"*)  echo '{"ok":true,"minds":[{"id":"g4"},{"id":"dj"},{"id":"translator"}]}' ;;
+  *"/internal/smoke"*)  echo '%s' ;;
+  *) exit 0 ;;
+esac
+exit 0
+""" % (log, smoke_resp))
+
+        _write_exe(os.path.join(self.mock_bin, "id"), """#!/bin/sh
+if [ "$1" = "-u" ]; then echo 1000; exit 0; fi
+if [ "$1" = "-un" ]; then echo piuser; exit 0; fi
+if [ "$1" = "-Gn" ]; then echo g4chat; exit 0; fi
+if [ "$1" = "g4chat" ]; then
+  exit %d
+fi
+exec /usr/bin/id "$@"
+""" % (0 if user_exists else 1))
+        _write_exe(os.path.join(self.mock_bin, "useradd"),
+                   "#!/bin/sh\necho \"useradd $*\" >> %r\nexit 0\n" % log)
+        _write_exe(os.path.join(self.mock_bin, "usermod"),
+                   "#!/bin/sh\necho \"usermod $*\" >> %r\nexit 0\n" % log)
+        _write_exe(os.path.join(self.mock_bin, "passwd"),
+                   "#!/bin/sh\necho \"passwd $*\" >> %r\nexit 0\n" % log)
+        _write_exe(os.path.join(self.mock_bin, "chown"),
+                   "#!/bin/sh\necho \"chown $*\" >> %r\nexit 0\n" % log)
+        _write_exe(os.path.join(self.mock_bin, "nginx"),
+                   "#!/bin/sh\necho \"nginx $*\" >> %r\nexit %d\n" % (log, 1 if nginx_fails else 0))
+        _write_exe(os.path.join(self.mock_bin, "runuser"), """#!/bin/sh
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--" ]; then shift; break; fi
+  shift
+done
+exec "$@"
+""")
+        return {
+            "G4_CHAT_USER": "g4chat",
+            "G4_CHAT_HOME": chat_home,
+            "G4_CHAT_VAR": chat_var,
+            "G4_CHAT_CONF": os.path.join(self.etc_dir, "g4chat.conf"),
+            "G4_CHAT_AGY_BIN": fake_agy,
+            "G4_SERVER_WAIT_TRIES": "2",
+            "G4_SERVER_WAIT_DELAY": "0.05",
+        }
+
+    def test_chat_conf_persistence_in_setup_conf(self):
+        extra = self._setup_chat_mocks(user_exists=True)
+        res = self._run_fn("""
+HOME_IFACE=wlan0
+HOME_SUBNET=198.51.100.0/24
+CHAT=yes
+save_setup_conf
+CHAT=no
+load_setup_conf
+echo "CHAT=$CHAT"
+""", extra_env=extra)
+        self.assertEqual(res.returncode, 0, msg=res.stderr + res.stdout)
+        self.assertIn("CHAT=yes", res.stdout)
+
+    def test_chat_install_twice_idempotent_firewall_untouched_and_remove(self):
+        extra = self._setup_chat_mocks(user_exists=True)
+        fw_file = os.path.join(self.etc_dir, "nftables.d", "g4.conf")
+        with open(fw_file, "w", encoding="utf-8") as fh:
+            fh.write("# untouched firewall\n")
+
+        res1 = self._run_fn("cmd_chat_install", extra_env=extra)
+        self.assertEqual(res1.returncode, 0, msg=res1.stderr + res1.stdout)
+        self.assertTrue(os.path.isfile(os.path.join(self.base_dir, "bin", "g4-chat")))
+        self.assertTrue(os.path.isfile(os.path.join(self.base_dir, "etc", "chat", "settings.json")))
+        self.assertTrue(os.path.isfile(
+            os.path.join(self.base_dir, "etc", "chat", "workspace", ".agents", "agents", "g4.md")))
+        self.assertTrue(os.path.isfile(os.path.join(self.etc_dir, "nginx", "g4music.d", "chat.conf")))
+        self.assertTrue(os.path.isfile(os.path.join(self.etc_dir, "systemd", "system", "g4-chat.service")))
+        self.assertTrue(os.path.isfile(os.path.join(self.var_dir, "drop", "app.zip")))
+        self.assertTrue(os.path.isfile(os.path.join(self.var_dir, "drop", "g4build.sh")))
+        with open(os.path.join(self.etc_dir, "g4music-setup.conf"), "r", encoding="utf-8") as fh:
+            self.assertIn("CHAT=yes", fh.read())
+        calls1 = self._read_calls()
+        self.assertNotIn("useradd", calls1)
+        self.assertIn("agy login --status", calls1)
+        self.assertIn("/api/chat/minds", calls1)
+        self.assertIn("/internal/smoke", calls1)
+        # Smoke test must NEVER send to or reset any user-visible chat!
+        self.assertNotIn("/api/chat/send", calls1)
+        self.assertNotIn("/api/chat/reset", calls1)
+        self.assertIn("curl -O http://10.77.0.1:8080/drop/g4build.sh", res1.stdout)
+
+        # 2nd run: idempotent (no daemon-reload, no nginx reload, no g4-chat restart)
+        open(self.log_file, "w", encoding="utf-8").close()
+        res2 = self._run_fn("cmd_chat_install", extra_env=extra)
+        self.assertEqual(res2.returncode, 0, msg=res2.stderr + res2.stdout)
+        calls2 = self._read_calls()
+        self.assertNotIn("systemctl daemon-reload", calls2)
+        self.assertNotIn("systemctl reload nginx", calls2)
+        self.assertNotIn("systemctl restart g4-chat", calls2)
+        self.assertNotIn("nft", calls2)
+        with open(fw_file, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "# untouched firewall\n")
+
+        # Remove: stops/disables g4-chat, removes unit and nginx drop-in, sets CHAT=no
+        res_rm = self._run_fn("cmd_chat_remove", extra_env=extra, stdin_text="n\nn\n")
+        self.assertEqual(res_rm.returncode, 0, msg=res_rm.stderr + res_rm.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.etc_dir, "systemd", "system", "g4-chat.service")))
+        self.assertFalse(os.path.exists(os.path.join(self.etc_dir, "nginx", "g4music.d", "chat.conf")))
+        self.assertTrue(os.path.isfile(os.path.join(self.etc_dir, "nginx", "sites-available", "g4music")))
+        with open(os.path.join(self.etc_dir, "g4music-setup.conf"), "r", encoding="utf-8") as fh:
+            self.assertIn("CHAT=no", fh.read())
+
+    def test_chat_lock_test_failure_keeps_service_off(self):
+        # 1) Leak fails lock test
+        extra = self._setup_chat_mocks(user_exists=False, lock_mode="leak")
+        res = self._run_fn("cmd_chat_install", extra_env=extra)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("lock test failed", res.stderr.lower())
+        calls = self._read_calls()
+        self.assertIn("useradd", calls)
+        self.assertIn("systemctl disable g4-chat.service", calls)
+        self.assertNotIn("systemctl start g4-chat.service", calls)
+        self.assertFalse(os.path.exists(os.path.join(self.etc_dir, "nginx", "g4music.d", "chat.conf")))
+
+        # 2) Broken chat (status=ERROR, no leaks) MUST also fail lock test!
+        extra_b = self._setup_chat_mocks(user_exists=True, lock_mode="broken")
+        res_b = self._run_fn("cmd_chat_install", extra_env=extra_b)
+        self.assertNotEqual(res_b.returncode, 0)
+        self.assertIn("status=SUCCESS", res_b.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.etc_dir, "nginx", "g4music.d", "chat.conf")))
+
+        # 3) Failed live port 8082 smoke test disables g4-chat.service!
+        extra_s = self._setup_chat_mocks(user_exists=True, lock_mode="ok", smoke_fails=True)
+        res_s = self._run_fn("cmd_chat_install", extra_env=extra_s)
+        self.assertNotEqual(res_s.returncode, 0)
+        self.assertIn("smoke test", res_s.stderr.lower())
+        self.assertIn("systemctl disable g4-chat.service", self._read_calls())
+
+    def test_chat_nginx_t_failure_restores_previous_nginx(self):
+        extra = self._setup_chat_mocks(user_exists=True, nginx_fails=True)
+        site_path = os.path.join(self.etc_dir, "nginx", "sites-available", "g4music")
+        with open(site_path, "w", encoding="utf-8") as fh:
+            fh.write("# original working site\n")
+        res = self._run_fn("install_chat_nginx", extra_env=extra)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("nginx -t failed", res.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.etc_dir, "nginx", "g4music.d", "chat.conf")))
+        with open(site_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "# original working site\n")
+        self.assertNotIn("systemctl reload nginx", self._read_calls())
+
+    def test_chat_upgrade_01_to_02_preserves_history_and_bundles_marbles(self):
+        import zipfile
+        extra = self._setup_chat_mocks(user_exists=True)
+        chat_var = os.path.join(self.tmp, "var_g4chat")
+        os.makedirs(chat_var, exist_ok=True)
+        hist_file = os.path.join(chat_var, "history_g4.json")
+        trans_file = os.path.join(chat_var, "history_translator.json")
+        usage_file = os.path.join(chat_var, "usage.json")
+        minds_file = os.path.join(chat_var, "minds.json")
+        with open(hist_file, "w", encoding="utf-8") as fh:
+            fh.write('{"conversation_id":"c1","messages":[{"role":"user","text":"keep me"}]}\n')
+        with open(trans_file, "w", encoding="utf-8") as fh:
+            fh.write('{"conversation_id":"c2","messages":[{"role":"user","text":"translate this"}]}\n')
+        with open(usage_file, "w", encoding="utf-8") as fh:
+            fh.write('{"day":"2026-12-30","count":7}\n')
+        # 0.2 minds.json without Step 2 "actions" key must survive upgrade & load with actions=False
+        with open(minds_file, "w", encoding="utf-8") as fh:
+            fh.write('{"minds":[{"id":"m_11223344","name":"Poet","status":"Haiku","instructions":"Be brief.","marble":"violet0","web_search":false,"voice":""}]}\n')
+
+        res = self._run_fn("cmd_chat_install", extra_env=dict(extra, G4_CHAT_VAR=chat_var))
+        self.assertEqual(res.returncode, 0, msg=res.stderr + res.stdout)
+
+        # Existing histories (g4 + translator), minds.json, and usage survive upgrade untouched
+        with open(hist_file, "r", encoding="utf-8") as fh:
+            self.assertIn("keep me", fh.read())
+        with open(trans_file, "r", encoding="utf-8") as fh:
+            self.assertIn("translate this", fh.read())
+        with open(usage_file, "r", encoding="utf-8") as fh:
+            self.assertIn('"count":7', fh.read())
+        with open(minds_file, "r", encoding="utf-8") as fh:
+            self.assertIn("m_11223344", fh.read())
+        calls = self._read_calls()
+        self.assertNotIn("/api/chat/send", calls)
+        self.assertNotIn("/api/chat/reset", calls)
+
+        # 0.2/0.3 runtime workspace for user Minds, chat_minds.py, and chat_actions.py installed
+        self.assertTrue(os.path.isdir(os.path.join(chat_var, "workspace", ".agents", "agents")))
+        self.assertTrue(os.path.isfile(os.path.join(self.base_dir, "lib", "chat_minds.py")))
+        self.assertTrue(os.path.isfile(os.path.join(self.base_dir, "lib", "chat_actions.py")))
+
+        # Verify 0.2 minds.json loads cleanly in MindStore with actions defaulting to False
+        import chat_config
+        import chat_minds
+        builtins = chat_config.load_buddies(os.path.join(self.base_dir, "etc", "chat", "buddies.json"))
+        ms = chat_minds.MindStore(builtins, chat_var, os.path.join(self.base_dir, "etc", "chat", "workspace"))
+        poet = ms.get_mind("m_11223344")
+        self.assertIsNotNone(poet)
+        self.assertFalse(poet["actions"])
+
+        # app.zip in drop folder includes marble PNG strips
+        app_zip = os.path.join(self.var_dir, "drop", "app.zip")
+        self.assertTrue(os.path.isfile(app_zip))
+        with zipfile.ZipFile(app_zip, "r") as zf:
+            names = set(zf.namelist())
+        self.assertIn("app/chat/marbles/blue0.png", names)
+        self.assertIn("app/chat/marbles/silver2.png", names)
+
+    def test_g4_verify_chat_check_runs_only_when_installed(self):
+        import common
+        import chat_minds
+        verify_mod = common.load_script(
+            "g4_verify_chat_test", os.path.join(common.ROOT, "pi", "bin", "g4-verify"))
+        self.assertTrue(verify_mod.check_chat_service(
+            True,
+            unit_path=os.path.join(self.tmp, "missing.service"),
+            nginx_path=os.path.join(self.tmp, "missing.conf"),
+        ))
+        self.assertFalse(verify_mod.is_chat_installed(
+            unit_path=os.path.join(self.tmp, "missing.service"),
+            nginx_path=os.path.join(self.tmp, "missing.conf"),
+        ))
+
+        # Frontmatter audit helper used by g4-verify catches tampering
+        good_md = chat_minds.render_mind_agent_md({
+            "id": "m_abcd1234", "name": "Poetry",
+            "instructions": "Write haiku.", "web_search": False,
+        })
+        ok_good, _ = chat_minds.verify_agent_frontmatter(good_md)
+        self.assertTrue(ok_good)
+        tampered = good_md.replace("tools: []", "tools:\n  - run_command")
+        ok_bad, reason = chat_minds.verify_agent_frontmatter(tampered)
+        self.assertFalse(ok_bad)
+        self.assertTrue(bool(reason))
+
+    def test_download_release_apps_checksum_idempotent_and_warnings(self):
+        """S9: setup.sh downloads images matching SHA-256, warns and continues on
+        wrong/missing/pending ones, and a second run downloads nothing."""
+        import hashlib
+
+        good1 = b"FAKE_MUSIC_DMG_BYTES_V111"
+        good2 = b"FAKE_CHAT_DMG_BYTES_V100"
+        bad1 = b"TAMPERED_VIDEO_DMG_BYTES"
+        sha_good1 = hashlib.sha256(good1).hexdigest()
+        sha_good2 = hashlib.sha256(good2).hexdigest()
+        sha_expected_bad = hashlib.sha256(b"EXPECTED_VIDEO_BYTES").hexdigest()
+
+        src_dir = os.path.join(self.tmp, "rel_src_dl")
+        os.makedirs(src_dir, exist_ok=True)
+        with open(os.path.join(src_dir, "G4-Music-1.1.1.dmg"), "wb") as fh:
+            fh.write(good1)
+        with open(os.path.join(src_dir, "G4-Video-1.1.0.dmg"), "wb") as fh:
+            fh.write(bad1)
+        with open(os.path.join(src_dir, "G4-Chat-1.0.0.dmg"), "wb") as fh:
+            fh.write(good2)
+
+        manifest = os.path.join(self.tmp, "apps.txt")
+        with open(manifest, "w", encoding="utf-8") as fh:
+            fh.write(
+                "# test manifest\n"
+                "G4-Music-1.1.1.dmg %d %s https://example.invalid/G4-Music-1.1.1.dmg\n"
+                "G4-Video-1.1.0.dmg %d %s https://example.invalid/G4-Video-1.1.0.dmg\n"
+                "G4-Missing-1.0.0.dmg 10 %s https://example.invalid/G4-Missing-1.0.0.dmg\n"
+                "G4-Pending-1.0.0.dmg 0 PENDING https://example.invalid/G4-Pending-1.0.0.dmg\n"
+                "G4-Chat-1.0.0.dmg %d %s https://example.invalid/G4-Chat-1.0.0.dmg\n"
+                % (len(good1), sha_good1, len(bad1), sha_expected_bad, sha_good1, len(good2), sha_good2)
+            )
+
+        dl_log = os.path.join(self.tmp, "curl_dl.log")
+        _write_exe(
+            os.path.join(self.mock_bin, "curl"),
+            '#!/bin/sh\n'
+            'out=""; url=""\n'
+            'while [ $# -gt 0 ]; do\n'
+            '  case "$1" in\n'
+            '    -o) out="$2"; shift 2 ;;\n'
+            '    --max-time) shift 2 ;;\n'
+            '    -*) shift ;;\n'
+            '    *) url="$1"; shift ;;\n'
+            '  esac\n'
+            'done\n'
+            'base="$(basename "$url")"\n'
+            'echo "$base" >> "%s"\n'
+            'if [ -f "%s/$base" ]; then\n'
+            '  cp "%s/$base" "$out"\n'
+            '  exit 0\n'
+            'fi\n'
+            'exit 22\n' % (dl_log, src_dir, src_dir),
+        )
+
+        # First run: installs good1 & good2, warns on bad1, missing, and pending
+        res = self._run_fn('download_release_apps "%s"' % manifest)
+        self.assertEqual(res.returncode, 0, msg=res.stderr + res.stdout)
+        apps_dir = os.path.join(self.var_dir, "drop", "apps")
+        self.assertTrue(os.path.isfile(os.path.join(apps_dir, "G4-Music-1.1.1.dmg")))
+        self.assertTrue(os.path.isfile(os.path.join(apps_dir, "G4-Chat-1.0.0.dmg")))
+        self.assertFalse(os.path.exists(os.path.join(apps_dir, "G4-Video-1.1.0.dmg")))
+        self.assertFalse(os.path.exists(os.path.join(apps_dir, "G4-Missing-1.0.0.dmg")))
+        self.assertFalse(os.path.exists(os.path.join(apps_dir, "G4-Pending-1.0.0.dmg")))
+        self.assertIn("failed SHA-256 check", res.stderr)
+        self.assertIn("could not download G4-Missing-1.0.0.dmg", res.stderr)
+        self.assertIn("skipping G4-Pending-1.0.0.dmg", res.stderr)
+
+        # Second run with only valid entries: downloads NOTHING
+        manifest_valid = os.path.join(self.tmp, "apps_valid.txt")
+        with open(manifest_valid, "w", encoding="utf-8") as fh:
+            fh.write(
+                "G4-Music-1.1.1.dmg %d %s https://example.invalid/G4-Music-1.1.1.dmg\n"
+                "G4-Chat-1.0.0.dmg %d %s https://example.invalid/G4-Chat-1.0.0.dmg\n"
+                % (len(good1), sha_good1, len(good2), sha_good2)
+            )
+        with open(dl_log, "w", encoding="utf-8") as fh:
+            fh.write("")
+        res2 = self._run_fn('download_release_apps "%s"' % manifest_valid)
+        self.assertEqual(res2.returncode, 0, msg=res2.stderr + res2.stdout)
+        with open(dl_log, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read().strip(), "", "second run must not re-download verified files")
+        self.assertIn("already present with verified SHA-256", res2.stdout)
+
+    def test_chat_install_with_non_agy_backend_skips_agy_and_lock_test(self):
+        """S13: With backend = echo in g4chat.conf, setup.sh chat skips installing
+        agy and its lock test, but still runs the live smoke test."""
+        extra = self._setup_chat_mocks(user_exists=True)
+        chat_conf = os.path.join(self.etc_dir, "g4chat.conf")
+        with open(chat_conf, "w", encoding="utf-8") as fh:
+            fh.write("[chat]\nbackend = echo\nmodel = echo\n")
+        # Make agy binary absent and make runuser fail if agy install/lock test were attempted
+        missing_agy = os.path.join(self.tmp, "no_such_agy")
+        res = self._run_fn(
+            "cmd_chat_install",
+            extra_env=dict(extra, G4_CHAT_AGY_BIN=missing_agy),
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr + res.stdout)
+        self.assertIn("skipping agy install and agy lock test", res.stdout)
+        self.assertIn("live g4-chat smoke test passed", res.stdout)
+        calls = self._read_calls()
+        self.assertNotIn("antigravity.google/install.sh", calls)
+        self.assertNotIn("Security lock test", calls)
+        self.assertIn("/internal/smoke", calls)
+        self.assertTrue(os.path.isfile(os.path.join(self.base_dir, "lib", "chat_echo.py")))
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -884,3 +1262,9 @@ class ConfirmPromptTests(unittest.TestCase):
             text = f.read()
         self.assertIn("while IFS= read -r -t 1 _;", text)
         self.assertIn("type yes or no", text)
+
+    def test_update_message_instructs_rebuilding_both_apps_and_deleting_app_zip(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "setup.sh")) as f:
+            text = f.read()
+        self.assertIn("delete ~/Desktop/Drop/app.zip first", text)
+        self.assertIn("sh g4build.sh && sh g4build.sh chat", text)

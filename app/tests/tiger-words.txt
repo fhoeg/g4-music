@@ -57,12 +57,15 @@ More
 Music
 NO
 NSASCIIStringEncoding
+NSAlertAlternateReturn
+NSAlertDefaultReturn
 NSAlternateKeyMask
 NSApp
 NSApplication
 NSArray
 NSAutoreleasePool
 NSBackingStoreBuffered
+NSBackspaceCharacter
 NSBezelBorder
 NSBezierPath
 NSBorderlessWindowMask
@@ -82,7 +85,10 @@ NSCursor
 NSData
 NSDate
 NSDefaultRunLoopMode
+NSDeleteCharacter
+NSDeleteFunctionKey
 NSDictionary
+NSDistributedNotificationCenter
 NSDownArrowFunctionKey
 NSError
 NSEvent
@@ -143,6 +149,7 @@ NSNoTitle
 NSNotFound
 NSNotification
 NSNotificationCenter
+NSNotificationSuspensionBehaviorDeliverImmediately
 NSNumber
 NSObject
 NSOrderedAscending
@@ -153,8 +160,11 @@ NSParagraphStyleAttributeName
 NSPipe
 NSPoint
 NSPointInRect
+NSProgressIndicator
+NSProgressIndicatorBarStyle
 NSPropertyListImmutable
 NSPropertyListSerialization
+NSPropertyListXMLFormat_v1_0
 NSQuickDrawView
 NSRange
 NSRect
@@ -162,6 +172,7 @@ NSRectFill
 NSResizableWindowMask
 NSRightArrowFunctionKey
 NSRightTextAlignment
+NSRunAlertPanel
 NSRunLoop
 NSScreen
 NSScrollView
@@ -327,6 +338,7 @@ age
 alb
 align
 all
+allKeys
 alloc
 alpha
 already
@@ -359,6 +371,8 @@ as
 ascending
 aspect
 at
+atIndex
+atomically
 attributeForKey
 attributes
 audio
@@ -456,6 +470,7 @@ continue
 control
 controlTextColor
 controlView
+controlTextDidEndEditing
 controller
 controls
 convertPoint
@@ -483,8 +498,10 @@ cut
 d
 data
 dataCell
+dataFromPropertyList
 dataSource
 dataUsingEncoding
+dataWithContentsOfFile
 date
 dateWithTimeIntervalSinceNow
 dealloc
@@ -497,9 +514,11 @@ defer
 define
 delegate
 deleteCharactersInRange
+deliverImmediately
 delta
 depth
 description
+deselectAll
 detach
 detachNewThreadSelector
 details
@@ -532,7 +551,9 @@ e
 each
 early
 edge
+editColumn
 editMenu
+editedRow
 else
 empty
 encoding
@@ -616,6 +637,7 @@ goes
 green
 h
 handled
+handler
 handling
 has
 hasPrefix
@@ -671,6 +693,7 @@ initWithSize
 initWithTitle
 initialize
 input
+insertObject
 inset
 inside
 inspection
@@ -782,6 +805,7 @@ mouseDownCanMoveWindow
 mouseLocation
 mouseMoved
 mouseUp
+movePath
 moveToPoint
 movieWithURL
 ms
@@ -816,6 +840,7 @@ numberWithDouble
 numberWithInt
 numeric
 obj
+objCType
 object
 objectAtIndex
 objectForInfoDictionaryKey
@@ -877,6 +902,7 @@ poll
 pool
 pos
 position
+postNotificationName
 pre
 prefer
 prepare
@@ -920,10 +946,12 @@ removeFromSuperview
 removeObject
 removeObjectAtIndex
 removeObjectForKey
+removeObjectIdenticalTo
 removeObserver
 render
 repeat
 repeats
+representedObject
 req
 request
 requestWithURL
@@ -944,6 +972,7 @@ returns
 right
 rl
 row
+rowAtPoint
 run
 runMode
 running
@@ -1004,6 +1033,7 @@ setCurrentTime
 setDataCell
 setDataSource
 setDelegate
+setDisplayedWhenStopped
 setDocumentView
 setDoubleAction
 setDoubleValue
@@ -1025,6 +1055,7 @@ setHidden
 setHighlightedTableColumn
 setImageInterpolation
 setImagePosition
+setIndeterminate
 setIndicatorImage
 setIntercellSpacing
 setKeyEquivalentModifierMask
@@ -1045,6 +1076,7 @@ setOpaque
 setPlaceholderString
 setRefusesFirstResponder
 setReleasedWhenClosed
+setRepresentedObject
 setRequestTimeout
 setResizingMask
 setRootObject
@@ -1059,6 +1091,7 @@ setStandardInput
 setStandardOutput
 setString
 setStringValue
+setStyle
 setSubmenu
 setTarget
 setTextColor
@@ -1143,6 +1176,7 @@ subviews
 sum
 summary
 super
+suspensionBehavior
 switch
 switched
 symbol
@@ -1181,6 +1215,7 @@ titleColor
 titleFont
 titles
 to
+toPath
 toTarget
 toggles
 top
@@ -1247,11 +1282,13 @@ windowWillClose
 with
 withAttributes
 withBytes
+withEvent
 withObject
 without
 would
 write
 writeData
+writeToFile
 writes
 written
 www

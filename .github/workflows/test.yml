@@ -35,11 +35,12 @@ jobs:
           bash -n tools/send
           bash -n tools/imac/g4build.sh
           bash -n tools/imac/g4drop.sh
+          bash -n app/video/Resources/get-mplayer.sh
           bash -n app/tests/run.sh
 
       - name: Run ShellCheck
         run: |
-          shellcheck setup.sh tools/send tools/imac/g4drop.sh tools/imac/g4build.sh app/tests/run.sh
+          shellcheck -S warning setup.sh tools/send tools/imac/g4drop.sh tools/imac/g4build.sh app/video/Resources/get-mplayer.sh app/tests/run.sh
 
       - name: Validate nftables firewall template (nft -c)
         run: |

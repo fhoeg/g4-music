@@ -51,6 +51,9 @@ NSString *G4LogCurrentPath(void);
     NSInteger _playlistsGen;
     NSInteger _playlistGen;
     NSInteger _searchGen;
+    NSInteger _artistGen;
+    NSInteger _matchGen;
+    NSInteger _statusGen;
     NSInteger _coverGen;
     NSTimeInterval _listTimeout;
     NSTimeInterval _prepareTimeout;
@@ -78,12 +81,32 @@ NSString *G4LogCurrentPath(void);
                       target:(id)target
                       action:(SEL)action;
 
+- (NSInteger)fetchArtistWithID:(NSString *)artistID
+                        target:(id)target
+                        action:(SEL)action;
+
+- (NSInteger)matchSongWithArtist:(NSString *)artist
+                           title:(NSString *)title
+                          target:(id)target
+                          action:(SEL)action;
+
+- (NSInteger)fetchStatusWithTarget:(id)target
+                            action:(SEL)action;
+
+- (void)createYouTubePlaylistWithTitle:(NSString *)title
+                              videoIDs:(NSArray *)videoIDs
+                               account:(NSString *)account
+                             requestID:(NSString *)requestID
+                                target:(id)target
+                                action:(SEL)action;
+
 - (NSInteger)fetchCoverAtPath:(NSString *)coverPath
                       trackID:(NSString *)trackID
                        target:(id)target
                        action:(SEL)action;
 
 - (void)invalidatePendingListRequests;
+- (void)invalidatePendingMatchRequests;
 - (void)invalidatePendingCoverRequests;
 
 - (void)prepareTrackID:(NSString *)trackID
@@ -107,6 +130,16 @@ NSString *G4LogCurrentPath(void);
                      generation:(NSInteger)generation
                          target:(id)target
                          action:(SEL)action;
+
+- (void)requestChatPath:(NSString *)subpath
+                 method:(NSString *)method
+                   body:(NSString *)formBody
+                timeout:(NSTimeInterval)timeout
+                   kind:(NSString *)kind
+              contextID:(NSString *)contextID
+             generation:(NSInteger)generation
+                 target:(id)target
+                 action:(SEL)action;
 
 + (NSString *)percentEncode:(NSString *)input;
 + (NSString *)signInAgainMessage;

@@ -173,15 +173,26 @@ class ServerIntegrationTests(unittest.TestCase):
         self.assertNotIn("album", special)
         self.assertNotIn("duration", special)
 
-        # /api/search songs, videos, albums
+        # /api/search songs, videos, albums, artists
         for kind, key in (("songs", "tracks"), ("videos", "tracks"),
-                          ("albums", "albums")):
+                          ("albums", "albums"), ("artists", "artists")):
             st, _, body = self._req("GET", "/api/search?q=Synth&kind=" + kind)
             self.assertEqual(st, 200)
             d = self._assert_valid_plist(body)
             self.assertTrue(d["ok"])
             self.assertEqual(d["kind"], kind)
             self.assertTrue(len(d[key]) >= 1)
+
+        # /api/artist
+        st, _, body = self._req("GET", "/api/artist?id=UCdevVivaldi000000000001")
+        self.assertEqual(st, 200)
+        d = self._assert_valid_plist(body)
+        self.assertTrue(d["ok"])
+        self.assertEqual(d["id"], "UCdevVivaldi000000000001")
+        self.assertEqual(d["name"], "Antonio Vivaldi")
+        self.assertEqual(len(d["tracks"]), 3)
+        self.assertEqual(len(d["albums"]), 2)
+        self.assertEqual(d["albums"][0]["artist"], "Antonio Vivaldi")
 
         # POST /api/prepare + poll GET /api/track until ready
         st, _, body = self._req("POST", "/api/prepare",
@@ -257,6 +268,8 @@ class ServerIntegrationTests(unittest.TestCase):
             "/api/track?id='x;%20id'",
             "/api/playlist?id=../secret",
             "/api/playlist?id='x;%20id'",
+            "/api/artist?id=PL123456",
+            "/api/artist?id=../secret",
             "/api/search?q=" + ("a" * 201),
             "/api/search?q=ok&kind=evil",
             "/api/search?q=bad%00ctrl",
@@ -277,6 +290,7 @@ class ServerIntegrationTests(unittest.TestCase):
         # Wrong HTTP methods refused with 405 (including OPTIONS & unsupported verbs)
         for method, path in (("GET", "/api/prepare"),
                              ("POST", "/api/playlists"),
+                             ("POST", "/api/artist"),
                              ("DELETE", "/api/status"),
                              ("OPTIONS", "/api/status"),
                              ("TRACE", "/api/status"),
@@ -312,6 +326,7 @@ class ServerIntegrationTests(unittest.TestCase):
         self.assertEqual(st, 200)
         text = body.decode("utf-8")
         self.assertIn("Signed in as <b>Demo User</b>", text)
+        self.assertIn('<a href="/drop/apps/">Get the apps</a>', text)
         self.assertIn("Liked Music", text)
         self.assertIn("Reload", text)
 
@@ -409,6 +424,213 @@ class ServerIntegrationTests(unittest.TestCase):
         html_text = body.decode("utf-8")
         self.assertIn("Playlists need a login", html_text)
         self.assertNotIn('class="errbox"', html_text)
+
+    def test_safari_search_page_rejects_artists_and_keeps_songs_videos_albums(self):
+        # Safari /search rejects kind=artists (cannot draw it)
+        st, _, body = self._req("GET", "/search?q=Vivaldi&kind=artists")
+        self.assertEqual(st, 400)
+        text = body.decode("utf-8")
+        self.assertIn("Invalid search kind", text)
+
+        # Safari /search still supports songs, videos, and albums
+        for kind in ("songs", "videos", "albums"):
+            st, _, body = self._req("GET", "/search?q=Synth&kind=" + kind)
+            self.assertEqual(st, 200, kind)
+            self.assertNotIn('class="errbox"', body.decode("utf-8"))
+
+        # /api/artist rate-limited and not_available responses
+        st, _, body = self._req("GET", "/api/artist?id=UCdevPaused0000000000001")
+        self.assertEqual(st, 429)
+        d = self._assert_valid_plist(body)
+        self.assertFalse(d["ok"])
+        self.assertEqual(d["error"]["code"], "paused")
+
+        st, _, body = self._req("GET", "/api/artist?id=UCunknown000000000000009")
+        self.assertEqual(st, 404)
+        d = self._assert_valid_plist(body)
+        self.assertFalse(d["ok"])
+        self.assertEqual(d["error"]["code"], "not_available")
+
+    def test_api_match_post_only_results_and_no_song_names_in_logs(self):
+        # Found match
+        st, _, body = self._req(
+            "POST", "/api/match",
+            body="artist=Antonio+Vivaldi&title=Spring",
+        )
+        self.assertEqual(st, 200)
+        d = self._assert_valid_plist(body)
+        self.assertTrue(d["ok"])
+        self.assertTrue(d["found"])
+        self.assertEqual(d["track"]["id"], "MCHclas0001")
+        self.assertEqual(d["track"]["duration"], 324)
+
+        # Not found match (invented song)
+        st, _, body = self._req(
+            "POST", "/api/match",
+            body="artist=Antonio+Vivaldi&title=Midnight+Sonata+In+Blue",
+        )
+        self.assertEqual(st, 200)
+        d = self._assert_valid_plist(body)
+        self.assertTrue(d["ok"])
+        self.assertFalse(d["found"])
+        self.assertNotIn("track", d)
+
+        # GET /api/match refused with 405
+        st, hdrs, body = self._req("GET", "/api/match?artist=Vivaldi&title=Spring")
+        self.assertEqual(st, 405)
+        self.assertEqual(hdrs.get("Allow"), "POST")
+
+        # POST /api/match ignores query string params (must come from POST body)
+        st, _, body = self._req(
+            "POST", "/api/match?artist=Antonio+Vivaldi&title=Spring",
+            body="",
+        )
+        self.assertEqual(st, 400)
+        d = self._assert_valid_plist(body)
+        self.assertFalse(d["ok"])
+        self.assertEqual(d["error"]["code"], "bad_request")
+
+        # Control chars / too-long artist or title rejected
+        for bad_body in (
+            "artist=Antonio%00Vivaldi&title=Spring",
+            "artist=" + ("a" * 81) + "&title=Song",
+            "artist=Artist&title=" + ("t" * 121),
+        ):
+            st, _, body = self._req("POST", "/api/match", body=bad_body)
+            self.assertEqual(st, 400, bad_body)
+
+        # Trigger error on match
+        st, _, body = self._req(
+            "POST", "/api/match",
+            body="artist=SecretArtistXYZ&title=trigger:offline",
+        )
+        self.assertEqual(st, 503)
+
+        # No song names or artist names in server logs
+        all_logs = "\n".join(self.logs)
+        for secret in ("Antonio Vivaldi", "Spring", "Midnight Sonata",
+                       "SecretArtistXYZ"):
+            self.assertNotIn(secret, all_logs)
+
+    def test_part_b_status_can_save_and_library_create_guards(self):
+        # /api/status reports can_save_playlists=True when signed in and enabled
+        st, _, body = self._req("GET", "/api/status")
+        self.assertEqual(st, 200)
+        d = self._assert_valid_plist(body)
+        self.assertTrue(d["can_save_playlists"])
+        self.assertEqual(d["account_name"], "Demo User")
+
+        # can_save_playlists becomes False when disabled in library_save
+        self.app.library_save.enabled = False
+        st, _, body = self._req("GET", "/api/status")
+        self.assertEqual(st, 200)
+        d = self._assert_valid_plist(body)
+        self.assertFalse(d["can_save_playlists"])
+        self.app.library_save.enabled = True
+
+        # can_save_playlists becomes False and create refused when state_damaged
+        self.app.library_save.state_damaged = True
+        st, _, body = self._req("GET", "/api/status")
+        self.assertEqual(st, 200)
+        d = self._assert_valid_plist(body)
+        self.assertFalse(d["can_save_playlists"])
+        st, _, body = self._req(
+            "POST", "/api/library/create",
+            body="title=Secret+Title&ids=aqz-KE-bpKQ&account=Demo+User&request_id=req_dmg_http1",
+            headers={"X-G4-Client": "G4Music"},
+        )
+        self.assertEqual(st, 409)
+        d = self._assert_valid_plist(body)
+        self.assertEqual(d["error"]["code"], "save_refused")
+        self.assertEqual(len(self.app.data._write_client.created_calls), 0)
+        self.app.library_save.state_damaged = False
+
+        # GET /api/library/create returns 405 Allow: POST
+        st, hdrs, _ = self._req("GET", "/api/library/create")
+        self.assertEqual(st, 405)
+        self.assertEqual(hdrs.get("Allow"), "POST")
+
+        # Missing X-G4-Client header refused with 409 save_refused, zero writes
+        st, _, body = self._req(
+            "POST", "/api/library/create",
+            body="title=Secret+Title&ids=aqz-KE-bpKQ&account=Demo+User&request_id=req_http_0001",
+        )
+        self.assertEqual(st, 409)
+        d = self._assert_valid_plist(body)
+        self.assertFalse(d["ok"])
+        self.assertEqual(d["error"]["code"], "save_refused")
+        self.assertEqual(len(self.app.data._write_client.created_calls), 0)
+
+        # Extra field (privacy=PUBLIC) refused with 400, zero writes
+        st, _, body = self._req(
+            "POST", "/api/library/create",
+            body="title=Secret+Title&ids=aqz-KE-bpKQ&account=Demo+User&request_id=req_http_0002&privacy=PUBLIC",
+            headers={"X-G4-Client": "G4Music"},
+        )
+        self.assertEqual(st, 400)
+        self.assertEqual(len(self.app.data._write_client.created_calls), 0)
+
+        # Extra query param refused with 400, zero writes
+        st, _, body = self._req(
+            "POST", "/api/library/create?extra=1",
+            body="title=Secret+Title&ids=aqz-KE-bpKQ&account=Demo+User&request_id=req_http_0003",
+            headers={"X-G4-Client": "G4Music"},
+        )
+        self.assertEqual(st, 400)
+        self.assertEqual(len(self.app.data._write_client.created_calls), 0)
+
+        # Duplicate IDs refused with 400, zero writes
+        st, _, body = self._req(
+            "POST", "/api/library/create",
+            body="title=Secret+Title&ids=aqz-KE-bpKQ,aqz-KE-bpKQ&account=Demo+User&request_id=req_http_0004",
+            headers={"X-G4-Client": "G4Music"},
+        )
+        self.assertEqual(st, 400)
+        self.assertEqual(len(self.app.data._write_client.created_calls), 0)
+
+        # Wrong account name refused with 409 save_refused, zero writes
+        st, _, body = self._req(
+            "POST", "/api/library/create",
+            body="title=Secret+Title&ids=aqz-KE-bpKQ&account=Other+Account&request_id=req_http_0005",
+            headers={"X-G4-Client": "G4Music"},
+        )
+        self.assertEqual(st, 409)
+        d = self._assert_valid_plist(body)
+        self.assertEqual(d["error"]["code"], "save_refused")
+        self.assertEqual(len(self.app.data._write_client.created_calls), 0)
+
+        # Valid POST succeeds with PRIVATE and exact ID order
+        st, _, body = self._req(
+            "POST", "/api/library/create",
+            body="title=Secret+Jazz+Mix&ids=DEVtrack003,aqz-KE-bpKQ&account=Demo+User&request_id=req_http_0006",
+            headers={"X-G4-Client": "G4Music"},
+        )
+        self.assertEqual(st, 200)
+        d = self._assert_valid_plist(body)
+        self.assertTrue(d["ok"])
+        self.assertEqual(d["requested_count"], 2)
+        self.assertEqual(d["saved_count"], 2)
+        self.assertEqual(len(self.app.data._write_client.created_calls), 1)
+        call = self.app.data._write_client.created_calls[0]
+        self.assertEqual(call["privacy_status"], "PRIVATE")
+        self.assertEqual(call["title"], "Secret Jazz Mix")
+        self.assertEqual(call["video_ids"], ["DEVtrack003", "aqz-KE-bpKQ"])
+
+        # Replay of same request_id returns cached result and does NOT write again
+        st, _, body = self._req(
+            "POST", "/api/library/create",
+            body="title=Secret+Jazz+Mix&ids=DEVtrack003,aqz-KE-bpKQ&account=Demo+User&request_id=req_http_0006",
+            headers={"X-G4-Client": "G4Music"},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(len(self.app.data._write_client.created_calls), 1)
+
+        # Logs never include playlist title or account name
+        all_logs = "\n".join(self.logs)
+        self.assertNotIn("Secret Jazz Mix", all_logs)
+        self.assertNotIn("Secret Title", all_logs)
+        self.assertNotIn("Demo User", all_logs)
+        self.assertNotIn("Other Account", all_logs)
 
 
 if __name__ == "__main__":

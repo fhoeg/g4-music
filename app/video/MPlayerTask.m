@@ -15,6 +15,7 @@
 #include <string.h>
 
 static int gMPlayerRunSeq = 0;
+static BOOL gIgnoreDefaultsMPlayerPath = NO;
 
 @interface MPlayerTask (Private)
 - (void)_sendCommand:(NSString *)cmd;
@@ -31,6 +32,28 @@ static int gMPlayerRunSeq = 0;
     signal(SIGPIPE, SIG_IGN);
 }
 
++ (NSString *)mplayerSupportDirectory {
+    NSUserDefaults *defaults;
+    NSString *overrideDir;
+
+    defaults = [NSUserDefaults standardUserDefaults];
+    overrideDir = [defaults stringForKey:@"MPlayerSupportDir"];
+    if (overrideDir != nil && [overrideDir length] > 0) {
+        return overrideDir;
+    }
+    return [[NSHomeDirectory() stringByAppendingPathComponent:
+        @"Library/Application Support"] stringByAppendingPathComponent:@"G4 Video"];
+}
+
++ (NSString *)installedMPlayerPath {
+    return [[self mplayerSupportDirectory] stringByAppendingPathComponent:
+        @"mplayer.app/Contents/MacOS/mplayer"];
+}
+
++ (void)setIgnoreDefaultsMPlayerPath:(BOOL)ignore {
+    gIgnoreDefaultsMPlayerPath = ignore;
+}
+
 + (NSString *)defaultMPlayerPath {
     NSUserDefaults *defaults;
     NSString *overridePath;
@@ -39,9 +62,11 @@ static int gMPlayerRunSeq = 0;
     NSFileManager *fm;
 
     defaults = [NSUserDefaults standardUserDefaults];
-    overridePath = [defaults stringForKey:@"MPlayerPath"];
-    if (overridePath != nil && [overridePath length] > 0) {
-        return overridePath;
+    if (!gIgnoreDefaultsMPlayerPath) {
+        overridePath = [defaults stringForKey:@"MPlayerPath"];
+        if (overridePath != nil && [overridePath length] > 0) {
+            return overridePath;
+        }
     }
 
     fm = [NSFileManager defaultManager];
@@ -56,6 +81,11 @@ static int gMPlayerRunSeq = 0;
         if ([fm isExecutableFileAtPath:cand]) {
             return cand;
         }
+    }
+
+    cand = [self installedMPlayerPath];
+    if (cand != nil && [fm isExecutableFileAtPath:cand]) {
+        return cand;
     }
     return nil;
 }

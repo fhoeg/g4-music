@@ -26,6 +26,7 @@ if _LIB not in sys.path:
     sys.path.insert(0, _LIB)
 
 import cache as cache_mod  # noqa: E402
+import chat_minds  # noqa: E402
 import config as config_mod  # noqa: E402
 import layout  # noqa: E402
 import mp4check  # noqa: E402
@@ -283,6 +284,144 @@ def check_no_video_cache(all_ok):
                   old_video_dir if os.path.exists(old_video_dir) else "")
 
 
+def check_library_save_code(all_ok):
+    """librarysave.py (the only YouTube write module) is root-owned and read-only."""
+    path = os.path.join(layout.LIB_DIR, "librarysave.py")
+    if not os.path.isfile(path):
+        return True
+    st = os.stat(path)
+    is_root = (st.st_uid == 0)
+    no_go_w = (stat.S_IMODE(st.st_mode) & 0o022) == 0
+    return report("SAVE", "%s is root-owned and read-only" % path,
+                  is_root and no_go_w,
+                  "uid=%d mode=%04o" % (st.st_uid, stat.S_IMODE(st.st_mode)))
+
+
+def is_chat_installed(unit_path="/etc/systemd/system/g4-chat.service",
+                      nginx_path="/etc/nginx/g4music.d/chat.conf"):
+    """True when the optional G4 Chat service is installed."""
+    return os.path.isfile(unit_path) or os.path.isfile(nginx_path)
+
+
+def check_chat_service(all_ok, unit_path="/etc/systemd/system/g4-chat.service",
+                       nginx_path="/etc/nginx/g4music.d/chat.conf",
+                       chat_user="g4chat",
+                       chat_var_dir="/var/lib/g4chat"):
+    """Check optional g4-chat service only when installed: user, loopback port, cookie isolation."""
+    if not is_chat_installed(unit_path=unit_path, nginx_path=nginx_path):
+        return True
+
+    proc = run(["systemctl", "is-active", "g4-chat"])
+    active = proc.stdout.strip() == "active"
+    ok = report("CHAT", "g4-chat service is active", active,
+                proc.stdout.strip())
+
+    if active:
+        pid_proc = run(["systemctl", "show", "-p", "MainPID", "--value",
+                        "g4-chat"])
+        pid = (pid_proc.stdout or "").strip()
+        if not pid.isdigit() or int(pid) <= 0:
+            ok &= report("CHAT", "g4-chat runs as %s" % chat_user, False,
+                         "no MainPID (%r)" % pid)
+        else:
+            ps_proc = run(["ps", "-o", "user=", "-p", pid])
+            owner = (ps_proc.stdout or "").strip()
+            ok &= report("CHAT", "g4-chat runs as %s" % chat_user,
+                         owner == chat_user,
+                         "user=%r pid=%s" % (owner, pid))
+
+    ss_proc = run(["ss", "-tln"])
+    if ss_proc.returncode != 0:
+        ok &= report("CHAT", "ss -tln failed for port 8082", False,
+                     (ss_proc.stderr or "").strip()[:120])
+    else:
+        addrs = parse_listen_addrs(ss_proc.stdout, 8082)
+        only_loopback = bool(addrs) and all(a == "127.0.0.1" for a in addrs)
+        ok &= report("CHAT", "port 8082 listens only on 127.0.0.1",
+                     only_loopback,
+                     "listeners: %s" % (", ".join(addrs) if addrs else "none"))
+
+    # Verify g4chat user cannot read YouTube cookies or secrets dir
+    secrets_target = (layout.COOKIE_FILE if os.path.isfile(layout.COOKIE_FILE)
+                      else layout.SECRETS_DIR)
+    if os.path.exists(secrets_target):
+        c_proc = run(["runuser", "-u", chat_user, "--", "test", "-r", secrets_target])
+        ok &= report("CHAT", "%s cannot read %s" % (chat_user, secrets_target),
+                     c_proc.returncode != 0)
+
+    # Verify settings.json, chat_actions.py, and g4-chat binary are root-owned and not writable by g4chat
+    for rel in (os.path.join(layout.BIN_DIR, "g4-chat"),
+                os.path.join(layout.LIB_DIR, "chat_actions.py"),
+                os.path.join(layout.ETC_DIR, "chat", "settings.json")):
+        if os.path.isfile(rel):
+            st = os.stat(rel)
+            is_root = (st.st_uid == 0)
+            no_go_w = (stat.S_IMODE(st.st_mode) & 0o022) == 0
+            ok &= report("CHAT", "%s is root-owned and read-only for %s" % (rel, chat_user),
+                         is_root and no_go_w,
+                         "uid=%d mode=%04o" % (st.st_uid, stat.S_IMODE(st.st_mode)))
+
+    # Verify built-in agent files keep locked frontmatter (even with app actions)
+    builtin_agents = os.path.join(layout.ETC_DIR, "chat", "workspace", ".agents", "agents")
+    if os.path.isdir(builtin_agents):
+        bad_builtin = []
+        checked_builtin = 0
+        for fname in sorted(os.listdir(builtin_agents)):
+            full = os.path.join(builtin_agents, fname)
+            if os.path.islink(full):
+                bad_builtin.append("%s: symlink" % fname)
+                continue
+            if not fname.endswith(".md") or not os.path.isfile(full):
+                continue
+            checked_builtin += 1
+            try:
+                with open(full, "r", encoding="utf-8") as fh:
+                    md_ok, reason = chat_minds.verify_agent_frontmatter(fh.read())
+                if not md_ok:
+                    bad_builtin.append("%s: %s" % (fname, reason))
+            except OSError as exc:
+                bad_builtin.append("%s: %s" % (fname, exc))
+        if checked_builtin > 0 or bad_builtin:
+            ok &= report("CHAT", "%d built-in Mind agent file(s) have locked frontmatter" % checked_builtin,
+                         not bad_builtin, "; ".join(bad_builtin[:5]))
+
+    # Verify /var/lib/g4chat permissions and any user-created Mind agent files
+    if os.path.isdir(chat_var_dir):
+        vst = os.stat(chat_var_dir)
+        try:
+            vowner = pwd.getpwuid(vst.st_uid).pw_name
+        except KeyError:
+            vowner = str(vst.st_uid)
+        ok &= report("CHAT", "%s owner is %s, mode 0700" % (chat_var_dir, chat_user),
+                     vowner == chat_user and stat.S_IMODE(vst.st_mode) == 0o700,
+                     "owner=%s mode=%04o" % (vowner, stat.S_IMODE(vst.st_mode)))
+
+        user_agents = os.path.join(chat_var_dir, "workspace", ".agents", "agents")
+        if os.path.isdir(user_agents):
+            bad_agents = []
+            checked = 0
+            for fname in sorted(os.listdir(user_agents)):
+                full = os.path.join(user_agents, fname)
+                if os.path.islink(full):
+                    bad_agents.append("%s: symlink" % fname)
+                    continue
+                if not fname.endswith(".md") or not os.path.isfile(full):
+                    continue
+                checked += 1
+                try:
+                    with open(full, "r", encoding="utf-8") as fh:
+                        md_ok, reason = chat_minds.verify_agent_frontmatter(fh.read())
+                    if not md_ok:
+                        bad_agents.append("%s: %s" % (fname, reason))
+                except OSError as exc:
+                    bad_agents.append("%s: %s" % (fname, exc))
+            if checked > 0 or bad_agents:
+                ok &= report("CHAT", "%d user Mind agent file(s) have locked frontmatter" % checked,
+                             not bad_agents, "; ".join(bad_agents[:5]))
+
+    return ok
+
+
 def print_evidence():
     """Print firewall rules and counters (never web logs, searches, or secrets)."""
     proc = run(["nft", "list", "table", "inet", "g4"])
@@ -305,6 +444,8 @@ def main(argv):
     ok &= check_server_listen(ok)
     ok &= check_media_cache(ok)
     ok &= check_no_video_cache(ok)
+    ok &= check_library_save_code(ok)
+    ok &= check_chat_service(ok)
     check_rpi_connect(ok)
     print_evidence()
     print("overall: %s" % ("PASS" if ok else "FAIL"))

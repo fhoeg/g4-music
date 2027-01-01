@@ -15,6 +15,8 @@ Design constraints:
 import html
 from urllib.parse import urlencode
 
+VALID_SEARCH_KINDS = ("songs", "videos", "albums")
+
 DOCTYPE = (
     '<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" '
     '"http://www.w3.org/TR/html4/loose.dtd">'
@@ -125,7 +127,8 @@ def _page_shell(title, body_html, account_name=None, refresh_seconds=None):
         '</head>\n'
         '<body>\n'
         '<div class="topbar">'
-        '<a href="/"><b>g4music</b></a>%(signed_in)s'
+        '<a href="/"><b>Sunflower</b></a>'
+        ' &nbsp;|&nbsp; <a href="/drop/apps/">Get the apps</a>%(signed_in)s'
         '</div>\n'
         '%(body)s\n'
         '</body>\n'

@@ -17,6 +17,7 @@ Covers:
 
 import base64
 import gzip
+import hashlib
 import http.server
 import os
 import re
@@ -25,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import zipfile
 
@@ -1119,6 +1121,445 @@ class TestG4BuildAndReturnPath(unittest.TestCase):
                     stderr=subprocess.PIPE,
                 )
 
+    def test_g4build_chat_builds_real_chat_app_from_same_zip(self):
+        """Verify sh g4build.sh chat builds the real app/chat/ + app/Api.m bundle on macOS."""
+        if sys.platform != "darwin" or shutil.which("clang") is None:
+            self.skipTest("macOS clang/Cocoa not available")
+        app_dir = os.path.join(ROOT, "app")
+        chat_dir = os.path.join(app_dir, "chat")
+        with open(os.path.join(chat_dir, "VERSION"), "r", encoding="utf-8") as fh:
+            expected_ver = fh.read().strip()
+
+        drop_dir = os.path.join(self.tmp, "DropRealChat")
+        apps_dir = os.path.join(self.tmp, "AppsRealChat")
+        os.makedirs(drop_dir)
+        os.makedirs(apps_dir)
+
+        app_zip = os.path.join(drop_dir, "app.zip")
+        with zipfile.ZipFile(app_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+            for root_d, _dirs, files in os.walk(app_dir):
+                rel_d = os.path.relpath(root_d, os.path.dirname(app_dir))
+                if rel_d.startswith(os.path.join("app", "tests")):
+                    continue
+                for fn in files:
+                    full = os.path.join(root_d, fn)
+                    zf.write(full, os.path.join(rel_d, fn))
+
+        res = self._run_g4build(
+            ["--send-log", "chat"],
+            extra_env={
+                "DROP_DIR": drop_dir,
+                "APPS_DIR": apps_dir,
+                "CC": "clang",
+                "CFLAGS": "-O2 -Wall -Wextra -Werror -Wno-deprecated-declarations -fno-objc-arc",
+                "RUN_ID": "20261230-101000-805",
+            },
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr + res.stdout)
+        self.assertIn("BUILD OK (version %s)" % expected_ver, res.stdout)
+
+        bundle = os.path.join(apps_dir, "G4 Chat.app")
+        self.assertTrue(os.path.isfile(os.path.join(bundle, "Contents", "MacOS", "G4Chat")))
+        self.assertTrue(os.path.isfile(os.path.join(bundle, "Contents", "Resources", "G4Chat.icns")))
+        marbles_dir = os.path.join(bundle, "Contents", "Resources", "marbles")
+        self.assertTrue(os.path.isdir(marbles_dir), "marbles directory must be bundled")
+        bundled_marbles = sorted(f for f in os.listdir(marbles_dir) if f.endswith(".png"))
+        self.assertEqual(len(bundled_marbles), 24, "all 24 marble strips must be bundled")
+        self.assertIn("blue0.png", bundled_marbles)
+        self.assertIn("silver2.png", bundled_marbles)
+        with open(os.path.join(bundle, "Contents", "Info.plist"), "r", encoding="utf-8") as fh:
+            plist_text = fh.read()
+        self.assertIn("<string>%s</string>" % expected_ver, plist_text)
+        self.assertIn("<string>G4Chat</string>", plist_text)
+        self.assertNotIn("@VERSION@", plist_text)
+
+
+    def test_g4build_release_imitation_tools_and_mplayer_guard(self):
+        """S5: g4build.sh release builds 3 DMGs in temp folder, leaves installed apps
+        untouched, writes SHA1SUMS.txt (with app.zip), and refuses if mplayer is inside."""
+        drop_dir = os.path.join(self.tmp, "DropRel")
+        apps_dir = os.path.join(self.tmp, "AppsRel")
+        rel_dir = os.path.join(self.tmp, "OutRel")
+        fake_bin = os.path.join(self.tmp, "FakeBinRel")
+        src_root = os.path.join(self.tmp, "rel_src", "app")
+        os.makedirs(drop_dir)
+        os.makedirs(apps_dir)
+        os.makedirs(fake_bin)
+
+        # Sentinel installed app that must NOT be touched or replaced
+        sentinel_app = os.path.join(apps_dir, "G4 Music.app")
+        os.makedirs(sentinel_app)
+        sentinel_file = os.path.join(sentinel_app, "sentinel.txt")
+        with open(sentinel_file, "w", encoding="utf-8") as fh:
+            fh.write("DO_NOT_TOUCH\n")
+
+        # Fake hdiutil that packs the srcfolder as a zip so we can inspect contents on any OS
+        fake_hdiutil = os.path.join(fake_bin, "hdiutil")
+        with open(fake_hdiutil, "w", encoding="utf-8") as fh:
+            fh.write(
+                "#!/bin/sh\n"
+                "set -e\n"
+                "sub=$1; shift\n"
+                "if [ \"$sub\" != \"create\" ]; then exit 0; fi\n"
+                "src=\"\"; out=\"\"\n"
+                "while [ $# -gt 0 ]; do\n"
+                "  case \"$1\" in\n"
+                "    -srcfolder) src=$2; shift 2 ;;\n"
+                "    -volname|-fs|-format) shift 2 ;;\n"
+                "    -ov) shift ;;\n"
+                "    *) out=$1; shift ;;\n"
+                "  esac\n"
+                "done\n"
+                "python3 -c 'import os,sys,zipfile; src,out=sys.argv[1],sys.argv[2]\n"
+                "with zipfile.ZipFile(out,\"w\") as z:\n"
+                " for r,ds,fs in os.walk(src):\n"
+                "  for d in ds:\n"
+                "   p=os.path.join(r,d)\n"
+                "   if os.path.islink(p): z.writestr(os.path.relpath(p,src)+\".symlink\", os.readlink(p))\n"
+                "  for f in fs:\n"
+                "   p=os.path.join(r,f)\n"
+                "   if os.path.islink(p): z.writestr(os.path.relpath(p,src)+\".symlink\", os.readlink(p))\n"
+                "   else: z.write(p, os.path.relpath(p,src))\n"
+                "' \"$src\" \"$out\"\n"
+            )
+        os.chmod(fake_hdiutil, 0o755)
+
+        # Fake ditto (cross-platform cp -R) and fake open/killall that fail if called!
+        for forbidden in ("open", "killall"):
+            fp = os.path.join(fake_bin, forbidden)
+            with open(fp, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\necho 'FORBIDDEN CALL: %s' >&2\nexit 99\n" % forbidden)
+            os.chmod(fp, 0o755)
+
+        fake_ditto = os.path.join(fake_bin, "ditto")
+        with open(fake_ditto, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\ncp -R \"$1\" \"$2\"\n")
+        os.chmod(fake_ditto, 0o755)
+
+        # Minimal app tree with Music, Video, Chat, GPL-2.0.txt, get-mplayer.sh
+        os.makedirs(os.path.join(src_root, "video", "dist"))
+        os.makedirs(os.path.join(src_root, "video", "Resources"))
+        os.makedirs(os.path.join(src_root, "chat", "marbles"))
+        with open(os.path.join(src_root, "VERSION"), "w", encoding="utf-8") as fh:
+            fh.write("1.1.1\n")
+        with open(os.path.join(src_root, "video", "VERSION"), "w", encoding="utf-8") as fh:
+            fh.write("1.1.0\n")
+        with open(os.path.join(src_root, "chat", "VERSION"), "w", encoding="utf-8") as fh:
+            fh.write("1.0.0\n")
+        with open(os.path.join(src_root, "video", "dist", "GPL-2.0.txt"), "w", encoding="utf-8") as fh:
+            fh.write("GNU GENERAL PUBLIC LICENSE Version 2\n")
+        with open(os.path.join(src_root, "video", "dist", "README-MPlayer.txt"), "w", encoding="utf-8") as fh:
+            fh.write("MPlayer notice\n")
+        with open(os.path.join(src_root, "video", "Resources", "get-mplayer.sh"), "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\necho OK\n")
+        with open(os.path.join(src_root, "chat", "marbles", "blue0.png"), "wb") as fh:
+            fh.write(b"\x89PNG\r\n\x1a\n")
+        with open(os.path.join(src_root, "Api.m"), "w", encoding="utf-8") as fh:
+            fh.write("int api_ok(void) { return 1; }\n")
+        for rel_main, exec_name, plist_dir in (
+            ("main.c", "G4Music", src_root),
+            (os.path.join("video", "main.c"), "G4Video", os.path.join(src_root, "video")),
+            (os.path.join("chat", "main.c"), "G4Chat", os.path.join(src_root, "chat")),
+        ):
+            with open(os.path.join(src_root, rel_main), "w", encoding="utf-8") as fh:
+                fh.write("#include <stdio.h>\nint main(void) { puts(\"OK\"); return 0; }\n")
+            with open(os.path.join(plist_dir, "Info.plist"), "w", encoding="utf-8") as fh:
+                fh.write(
+                    '<?xml version="1.0" encoding="UTF-8"?>\n'
+                    '<plist version="1.0"><dict>\n'
+                    '<key>CFBundleExecutable</key><string>%s</string>\n'
+                    '<key>CFBundleShortVersionString</key><string>@VERSION@</string>\n'
+                    '</dict></plist>\n' % exec_name
+                )
+
+        app_zip = os.path.join(drop_dir, "app.zip")
+        _zip_dir(src_root, app_zip)
+
+        env = {
+            "PATH": fake_bin + os.pathsep + os.environ.get("PATH", ""),
+            "DROP_DIR": drop_dir,
+            "APPS_DIR": apps_dir,
+            "RELEASE_DIR": rel_dir,
+            "CC": "cc",
+            "CFLAGS": "-O2",
+            "FRAMEWORKS": "none",
+            "NO_LAUNCH": "0",
+        }
+        res = self._run_g4build(["release"], extra_env=env)
+        self.assertEqual(res.returncode, 0, msg=res.stderr + res.stdout)
+        self.assertIn("RELEASE OK:", res.stdout)
+
+        # Installed app untouched
+        with open(sentinel_file, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "DO_NOT_TOUCH\n")
+        self.assertFalse(os.path.exists(os.path.join(apps_dir, "G4 Video.app")))
+        self.assertFalse(os.path.exists(os.path.join(apps_dir, "G4 Chat.app")))
+
+        # Check all three DMGs and their contents
+        expected_dmgs = [
+            ("G4-Music-1.1.1.dmg", "G4 Music.app/Contents/MacOS/G4Music"),
+            ("G4-Video-1.1.0.dmg", "G4 Video.app/Contents/MacOS/G4Video"),
+            ("G4-Chat-1.0.0.dmg", "G4 Chat.app/Contents/MacOS/G4Chat"),
+        ]
+        for dmg_name, exe_rel in expected_dmgs:
+            dmg_path = os.path.join(rel_dir, dmg_name)
+            self.assertTrue(os.path.isfile(dmg_path), "missing " + dmg_name)
+            with zipfile.ZipFile(dmg_path, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn(exe_rel, names)
+                self.assertIn("GPL-2.0.txt", names)
+                self.assertIn("Read Me.txt", names)
+                self.assertIn("Applications.symlink", names)
+                self.assertEqual(zf.read("Applications.symlink").decode("utf-8"), "/Applications")
+                readme = zf.read("Read Me.txt").decode("utf-8")
+                self.assertIn("v2.0", readme)
+                self.assertIn("https://github.com/fhoeg/sunflower", readme)
+                for n in names:
+                    base = os.path.basename(n).lower()
+                    self.assertNotEqual(base, "mplayer")
+                if dmg_name.startswith("G4-Video"):
+                    self.assertIn("G4 Video.app/Contents/Resources/get-mplayer.sh", names)
+
+        # SHA1SUMS.txt lists all 3 DMGs and app.zip with accurate SHA-1
+        sums_path = os.path.join(rel_dir, "SHA1SUMS.txt")
+        self.assertTrue(os.path.isfile(sums_path))
+        with open(sums_path, "r", encoding="utf-8") as fh:
+            lines = [ln.strip() for ln in fh if ln.strip()]
+        self.assertEqual(len(lines), 4)
+        parsed = dict((ln.split()[1], ln.split()[0]) for ln in lines)
+        for dmg_name, _ in expected_dmgs:
+            with open(os.path.join(rel_dir, dmg_name), "rb") as fh:
+                self.assertEqual(parsed[dmg_name], hashlib.sha1(fh.read()).hexdigest())
+        with open(app_zip, "rb") as fh:
+            self.assertEqual(parsed["app.zip"], hashlib.sha1(fh.read()).hexdigest())
+
+        # Guard: if a forbidden `mplayer` binary sneaks into Resources, release MUST refuse!
+        bad_mp = os.path.join(src_root, "video", "Resources", "mplayer")
+        with open(bad_mp, "wb") as fh:
+            fh.write(b"FAKE_MPLAYER_BINARY")
+        _zip_dir(src_root, app_zip)
+        rel_dir2 = os.path.join(self.tmp, "OutRelBad")
+        res_bad = self._run_g4build(["release"], extra_env=dict(env, RELEASE_DIR=rel_dir2))
+        self.assertNotEqual(res_bad.returncode, 0)
+        self.assertIn("REFUSING release image", res_bad.stderr)
+        self.assertFalse(os.path.exists(os.path.join(rel_dir2, "G4-Video-1.1.0.dmg")))
+
+    def test_get_mplayer_script_all_scenarios(self):
+        """S7: get-mplayer.sh handles success, Pi off, file missing, damaged DMG/bin,
+        disk full, and cancel with clean unmount and zero half-finished files."""
+        script = os.path.join(ROOT, "app", "video", "Resources", "get-mplayer.sh")
+        fake_bin = os.path.join(self.tmp, "FakeMPBin")
+        os.makedirs(fake_bin)
+
+        fake_mp_bytes = b"#!/bin/sh\necho FAKE_MPLAYER_OK\n"
+        fake_mp_sha1 = hashlib.sha1(fake_mp_bytes).hexdigest()
+        fake_dmg_bytes = b"FAKE_DMG_PAYLOAD_12345"
+        fake_dmg_sha1 = hashlib.sha1(fake_dmg_bytes).hexdigest()
+
+        src_dmg = os.path.join(self.tmp, "src.dmg")
+        with open(src_dmg, "wb") as fh:
+            fh.write(fake_dmg_bytes)
+
+        # Fake curl controlled by FAKE_CURL_MODE
+        fake_curl = os.path.join(fake_bin, "curl")
+        with open(fake_curl, "w", encoding="utf-8") as fh:
+            fh.write(
+                "#!/bin/sh\n"
+                "out=\"\"\n"
+                "while [ $# -gt 0 ]; do\n"
+                "  case \"$1\" in\n"
+                "    -o) out=$2; shift 2 ;;\n"
+                "    -m|-w) shift 2 ;;\n"
+                "    *) shift ;;\n"
+                "  esac\n"
+                "done\n"
+                "case \"${FAKE_CURL_MODE:-ok}\" in\n"
+                "  ok)\n"
+                "    cp \"$FAKE_SRC_DMG\" \"$out\"\n"
+                "    printf '200'\n"
+                "    exit 0 ;;\n"
+                "  404)\n"
+                "    printf '404'\n"
+                "    exit 0 ;;\n"
+                "  unreachable)\n"
+                "    printf '000'\n"
+                "    exit 7 ;;\n"
+                "  bad_dmg)\n"
+                "    printf 'CORRUPTED' > \"$out\"\n"
+                "    printf '200'\n"
+                "    exit 0 ;;\n"
+                "  diskfull)\n"
+                "    echo 'No space left on device' >&2\n"
+                "    exit 23 ;;\n"
+                "  slow)\n"
+                "    sleep 10 &\n"
+                "    wait $!\n"
+                "    exit 0 ;;\n"
+                "esac\n"
+            )
+        os.chmod(fake_curl, 0o755)
+
+        # Fake hdiutil that records attach/detach state in a marker file
+        mount_log = os.path.join(self.tmp, "hdiutil.log")
+        fake_hdiutil = os.path.join(fake_bin, "hdiutil")
+        with open(fake_hdiutil, "w", encoding="utf-8") as fh:
+            fh.write(
+                "#!/bin/sh\n"
+                "sub=$1; shift\n"
+                "if [ \"$sub\" = \"attach\" ]; then\n"
+                "  mnt=\"\"\n"
+                "  while [ $# -gt 0 ]; do\n"
+                "    case \"$1\" in\n"
+                "      -mountpoint) mnt=$2; shift 2 ;;\n"
+                "      *) shift ;;\n"
+                "    esac\n"
+                "  done\n"
+                "  echo \"ATTACH $mnt\" >> \"$FAKE_MNT_LOG\"\n"
+                "  mkdir -p \"$mnt/MPlayer OSX Extended.app/Contents/Resources/Binaries/mpextended.mpBinaries/Contents/MacOS\"\n"
+                "  if [ \"${FAKE_BIN_MODE:-ok}\" = \"ok\" ]; then\n"
+                "    cp \"$FAKE_MP_BIN\" \"$mnt/MPlayer OSX Extended.app/Contents/Resources/Binaries/mpextended.mpBinaries/Contents/MacOS/mplayer\"\n"
+                "  else\n"
+                "    printf 'TAMPERED' > \"$mnt/MPlayer OSX Extended.app/Contents/Resources/Binaries/mpextended.mpBinaries/Contents/MacOS/mplayer\"\n"
+                "  fi\n"
+                "  if [ \"${FAKE_ATTACH_SLOW:-0}\" = \"1\" ]; then\n"
+                "    sleep 10 &\n"
+                "    wait $!\n"
+                "  fi\n"
+                "  exit 0\n"
+                "elif [ \"$sub\" = \"detach\" ]; then\n"
+                "  echo \"DETACH $*\" >> \"$FAKE_MNT_LOG\"\n"
+                "  exit 0\n"
+                "fi\n"
+            )
+        os.chmod(fake_hdiutil, 0o755)
+
+        fake_mp_file = os.path.join(self.tmp, "fake_mp_src")
+        with open(fake_mp_file, "wb") as fh:
+            fh.write(fake_mp_bytes)
+
+        fake_df = os.path.join(fake_bin, "df")
+        with open(fake_df, "w", encoding="utf-8") as fh:
+            fh.write(
+                "#!/bin/sh\n"
+                "printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\n'\n"
+                "printf '/dev/disk0 1000000 500000 %s 50%% /\\n' \"${FAKE_FREE_KB:-500000}\"\n"
+            )
+        os.chmod(fake_df, 0o755)
+
+        def run_gm(dest, extra=None):
+            env = dict(os.environ)
+            env.update({
+                "MPLAYER_DMG_SHA1": fake_dmg_sha1,
+                "MPLAYER_BIN_SHA1": fake_mp_sha1,
+                "CURL_BIN": fake_curl,
+                "HDIUTIL_BIN": fake_hdiutil,
+                "DF_BIN": fake_df,
+                "FAKE_SRC_DMG": src_dmg,
+                "FAKE_MP_BIN": fake_mp_file,
+                "FAKE_MNT_LOG": mount_log,
+            })
+            if extra:
+                env.update(extra)
+            return subprocess.run(
+                ["/bin/sh", script, "http://10.77.0.1:8080", dest],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, env=env, timeout=15,
+            )
+
+        # 1. Success
+        d_ok = os.path.join(self.tmp, "mp_ok")
+        r = run_gm(d_ok)
+        self.assertEqual(r.returncode, 0, msg=r.stdout + r.stderr)
+        self.assertIn("OK " + os.path.join(d_ok, "mplayer.app/Contents/MacOS/mplayer"), r.stdout)
+        inst_bin = os.path.join(d_ok, "mplayer.app", "Contents", "MacOS", "mplayer")
+        self.assertTrue(os.access(inst_bin, os.X_OK))
+        with open(mount_log, "r", encoding="utf-8") as fh:
+            mlog = fh.read()
+        self.assertIn("ATTACH ", mlog)
+        self.assertIn("DETACH ", mlog)
+        # No leftover staging dirs
+        self.assertEqual(os.listdir(d_ok), ["mplayer.app"])
+
+        # 2. Pi off / unreachable
+        d_off = os.path.join(self.tmp, "mp_off")
+        r = run_gm(d_off, {"FAKE_CURL_MODE": "unreachable"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("ERROR PI_UNREACHABLE ", r.stdout)
+        self.assertFalse(os.path.exists(os.path.join(d_off, "mplayer.app")))
+
+        # 3. Missing on Pi (404)
+        d_404 = os.path.join(self.tmp, "mp_404")
+        r = run_gm(d_404, {"FAKE_CURL_MODE": "404"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("ERROR MISSING_ON_PI ", r.stdout)
+        self.assertIn("./setup.sh update", r.stdout)
+        self.assertFalse(os.path.exists(os.path.join(d_404, "mplayer.app")))
+
+        # 4. Damaged DMG checksum
+        d_bad_dmg = os.path.join(self.tmp, "mp_baddmg")
+        r = run_gm(d_bad_dmg, {"FAKE_CURL_MODE": "bad_dmg"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("ERROR BAD_CHECKSUM ", r.stdout)
+        self.assertFalse(os.path.exists(os.path.join(d_bad_dmg, "mplayer.app")))
+
+        # 5. Damaged binary inside DMG (must detach mount!)
+        with open(mount_log, "w", encoding="utf-8") as fh:
+            fh.write("")
+        d_bad_bin = os.path.join(self.tmp, "mp_badbin")
+        r = run_gm(d_bad_bin, {"FAKE_BIN_MODE": "bad"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("ERROR BAD_CHECKSUM ", r.stdout)
+        self.assertFalse(os.path.exists(os.path.join(d_bad_bin, "mplayer.app")))
+        with open(mount_log, "r", encoding="utf-8") as fh:
+            mlog = fh.read()
+        self.assertIn("ATTACH ", mlog)
+        self.assertIn("DETACH ", mlog)
+
+        # 6. Disk full (pre-check and during curl)
+        d_full = os.path.join(self.tmp, "mp_full")
+        r = run_gm(d_full, {"FAKE_FREE_KB": "100"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("ERROR DISK_FULL ", r.stdout)
+        self.assertFalse(os.path.exists(os.path.join(d_full, "mplayer.app")))
+
+        d_full2 = os.path.join(self.tmp, "mp_full2")
+        r = run_gm(d_full2, {"FAKE_CURL_MODE": "diskfull"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("ERROR DISK_FULL ", r.stdout)
+        self.assertFalse(os.path.exists(os.path.join(d_full2, "mplayer.app")))
+
+        # 7. Cancel mid-download (SIGTERM) -> exits promptly, nothing half-finished
+        d_cancel = os.path.join(self.tmp, "mp_cancel")
+        env_c = dict(os.environ)
+        env_c.update({
+            "MPLAYER_DMG_SHA1": fake_dmg_sha1,
+            "MPLAYER_BIN_SHA1": fake_mp_sha1,
+            "CURL_BIN": fake_curl,
+            "HDIUTIL_BIN": fake_hdiutil,
+            "DF_BIN": fake_df,
+            "FAKE_SRC_DMG": src_dmg,
+            "FAKE_MP_BIN": fake_mp_file,
+            "FAKE_MNT_LOG": mount_log,
+            "FAKE_CURL_MODE": "slow",
+        })
+        proc = subprocess.Popen(
+            ["/bin/sh", script, "http://10.77.0.1:8080", d_cancel],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env_c,
+        )
+        try:
+            time.sleep(0.3)
+            proc.terminate()
+            proc.wait(timeout=5)
+        finally:
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse(os.path.exists(os.path.join(d_cancel, "mplayer.app")))
+        if os.path.isdir(d_cancel):
+            self.assertEqual(os.listdir(d_cancel), [])
+
 
 class TestMakeIcns(unittest.TestCase):
     """Tests for tools/make-icns and committed app/G4Music.icns (Tiger classic format)."""
@@ -1209,27 +1650,33 @@ class TestMakeIcns(unittest.TestCase):
             os.path.join(ROOT, "app", "video", "G4Video.icns"),
             os.path.join(ROOT, "icon", "g4-video-icon-1024.png"),
         )
+        self._assert_valid_tiger_icns(
+            os.path.join(ROOT, "app", "chat", "G4Chat.icns"),
+            os.path.join(ROOT, "icon", "g4-chat-icon-1024.png"),
+        )
 
     def test_tiger_portability_static_checks(self):
-        # 1. Valid POSIX /bin/sh syntax
-        syn = subprocess.run(
-            ["/bin/sh", "-n", G4BUILD],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        self.assertEqual(syn.returncode, 0, msg=syn.stderr)
+        # 1. Valid POSIX /bin/sh syntax for both g4build.sh and get-mplayer.sh
+        get_mp = os.path.join(ROOT, "app", "video", "Resources", "get-mplayer.sh")
+        for script_path in (G4BUILD, get_mp):
+            syn = subprocess.run(
+                ["/bin/sh", "-n", script_path],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.assertEqual(syn.returncode, 0, msg=syn.stderr)
 
-        with open(G4BUILD, "rb") as fh:
-            raw = fh.read()
-        # 2. Pure ASCII
-        self.assertTrue(all(b < 128 for b in raw), "g4build.sh must be ASCII only")
-        text = raw.decode("ascii")
-        # 3. No bash 3+ / OpenSSL 1.0+ / GNUisms that fail on Tiger 10.4
-        self.assertNotIn("pipefail", text)
-        self.assertNotIn("[[", text)
-        self.assertIsNone(re.search(r"openssl\b[^\n]*\s-A\b", text))
-        self.assertIsNone(re.search(r"mktemp\s+-d\s*($|[;|&`])", text, re.MULTILINE))
+            with open(script_path, "rb") as fh:
+                raw = fh.read()
+            # 2. Pure ASCII
+            self.assertTrue(all(b < 128 for b in raw), "%s must be ASCII only" % script_path)
+            text = raw.decode("ascii")
+            # 3. No bash 3+ / OpenSSL 1.0+ / GNUisms that fail on Tiger 10.4
+            self.assertNotIn("pipefail", text)
+            self.assertNotIn("[[", text)
+            self.assertIsNone(re.search(r"openssl\b[^\n]*\s-A\b", text))
+            self.assertIsNone(re.search(r"mktemp\s+-d\s*($|[;|&`])", text, re.MULTILINE))
 
 
 if __name__ == "__main__":

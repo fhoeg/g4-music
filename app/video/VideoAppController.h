@@ -12,6 +12,7 @@
 #import "VideoControls.h"
 #import "VideoList.h"
 #import "VideoThumbs.h"
+#import "MPlayerInstaller.h"
 #include <mach/mach.h>
 
 @interface VideoAppController : NSObject {
@@ -113,6 +114,21 @@
     NSInteger _textSetCount;
     NSInteger _tableReloadCount;
     NSInteger _rowRedrawCount;
+
+    BOOL _ipcRegistered;
+
+    /* On-demand MPlayer installer */
+    G4MPlayerInstaller *_mplayerInstaller;
+    NSDictionary *_pendingPlayVideo;
+    NSTimer *_launchMPlayerTimer;
+    NSWindow *_mplayerProgressWindow;
+    NSTextField *_mplayerProgressLabel;
+    NSProgressIndicator *_mplayerProgressBar;
+    NSButton *_mplayerCancelButton;
+    NSInteger _mplayerPromptCount;
+    NSInteger _testMPlayerPromptChoice;
+    NSString *_lastMPlayerErrorCode;
+    NSString *_lastMPlayerErrorMessage;
 }
 
 - (id)initWithApi:(G4Api *)api player:(G4VideoPlayer *)player;
@@ -200,6 +216,21 @@
 - (void)enterFullScreen;
 - (void)exitFullScreen;
 - (void)toggleFullScreen:(id)sender;
+- (void)registerIPC;
+- (void)unregisterIPC;
+- (BOOL)handleRemoteCommandDictionary:(NSDictionary *)info;
+
+/* On-demand MPlayer installer */
+- (BOOL)hasUsableMPlayer;
+- (void)promptForMPlayerWithPendingVideo:(NSDictionary *)video;
+- (void)startGettingMPlayer;
+- (void)cancelGettingMPlayer:(id)sender;
+- (BOOL)isGettingMPlayer;
+- (NSWindow *)mplayerProgressWindow;
+- (NSInteger)mplayerPromptCount;
+- (void)setTestMPlayerPromptChoice:(NSInteger)choice;
+- (NSString *)lastMPlayerErrorCode;
+- (NSString *)lastMPlayerErrorMessage;
 
 @end
 

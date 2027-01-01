@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sunflower — Music, video and chat for PowerPC Macs with Tiger</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <nav class="nav" aria-label="Main navigation">
+    <div class="nav-pills">
+      <a class="on" href="index.html" aria-current="page">Sunflower</a>
+      <a href="#music">G4 Music</a>
+      <a href="#video">G4 Video</a>
+      <a href="#chat">G4 Chat</a>
+      <a href="#download">Download</a>
+      <a href="setup.html">Setup</a>
+      <a href="https://github.com/fhoeg/sunflower/blob/v2.0/docs/developers.md">Developers</a>
+    </div>
+  </nav>
+
+  <main>
+    <header class="hero">
+      <div class="flower" aria-hidden="true"></div>
+      <h1>Sunflower. Your PowerPC Mac plays again.</h1>
+      <p class="tagline">Music, video and chat for PowerPC Macs with Mac OS X Tiger, with help from a Raspberry Pi.</p>
+      <div class="hero-actions">
+        <a class="btn" href="#download">Download</a>
+        <a class="btn btn-secondary" href="setup.html">Set up</a>
+      </div>
+      <figure class="hero-shot">
+        <img src="img/all-apps.jpg" width="640" height="480" alt="screenshot: G4 Music, G4 Video, and G4 Chat running together on Mac OS X Tiger">
+        <figcaption>G4 Music, G4 Video, and G4 Chat on Mac OS X 10.4.11 Tiger.</figcaption>
+      </figure>
+    </header>
+
+    <section class="prod" id="music">
+      <div class="copy">
+        <img class="app-icon" src="img/icon-music.png" width="76" height="76" alt="G4 Music vinyl icon">
+        <h2>G4 Music</h2>
+        <h3>Your library, on the sunflower.</h3>
+        <p>Search YouTube Music and play your playlists in a native Mac OS X 10.4 app that feels like 2002.</p>
+        <ul>
+          <li>Search songs, albums, and artists (with Top Songs and Albums)</li>
+          <li>Playlists built from a sentence in G4 Chat, kept under "On this iMac"</li>
+          <li>Optional one-click save to YouTube Music, always as a private playlist after confirmation</li>
+          <li>Works signed out for search (128 kbps); playlists need a YouTube login; 256 kbps needs Premium</li>
+        </ul>
+        <a class="btn" href="#download">Download G4 Music</a>
+        <span class="meta-note">G4 Music 1.2.0 · Disk image · Mac OS X 10.4.11 · PowerPC</span>
+      </div>
+      <figure class="shot shot-pair">
+        <div>
+          <img src="img/g4-music.jpg" width="560" height="357" alt="G4 Music screenshot: artist albums and local playlists">
+          <figcaption>G4 Music browsing artists, albums, and local playlists.</figcaption>
+        </div>
+        <div>
+          <img src="img/g4-music-playlist.jpg" width="560" height="420" alt="G4 Music screenshot: a playlist being built">
+          <figcaption>Building a playlist from G4 Chat.</figcaption>
+        </div>
+      </figure>
+    </section>
+
+    <section class="prod flip" id="video">
+      <div class="copy">
+        <img class="app-icon" src="img/icon-video.png" width="76" height="76" alt="G4 Video icon">
+        <h2>G4 Video</h2>
+        <h3>Streaming that the G4 can handle.</h3>
+        <p>Search YouTube videos and channels and watch live 240p playback in a window or full screen — no login required.</p>
+        <ul>
+          <li>Videos and channels, with thumbnails and quick seeking</li>
+          <li>Starts in seconds without filling the Raspberry Pi's SD card</li>
+          <li>Powered by MPlayer (the app fetches and verifies the original MPlayer from your Pi on first start)</li>
+        </ul>
+        <a class="btn" href="#download">Download G4 Video</a>
+        <span class="meta-note">G4 Video 1.1.0 · Disk image (without MPlayer) · Mac OS X 10.4.11 · PowerPC</span>
+      </div>
+      <figure class="shot">
+        <img src="img/g4-video.jpg" width="560" height="378" alt="G4 Video screenshot playing Big Buck Bunny">
+        <figcaption>G4 Video playing Big Buck Bunny (Blender Foundation, CC BY 3.0).</figcaption>
+      </figure>
+    </section>
+
+    <section class="prod" id="chat">
+      <div class="copy">
+        <img class="app-icon" src="img/icon-chat.png" width="76" height="76" alt="G4 Chat icon">
+        <h2>G4 Chat</h2>
+        <h3>Meet your Minds.</h3>
+        <p>Chat in glossy speech bubbles with assistants that live in glass marbles, and let them control your music and video apps.</p>
+        <ul>
+          <li>Built-in Minds (G4, DJ, Translator) plus create your own Minds with custom instructions</li>
+          <li>"Play some Vivaldi" or "Make an hour of baroque strings"</li>
+          <li>Optional: uses a personal Google account with Antigravity CLI (tested with a Google AI subscription) (<code>agy</code>); other AI providers can be added</li>
+        </ul>
+        <a class="btn" href="#download">Download G4 Chat</a>
+        <span class="meta-note">G4 Chat 1.1.0 · Disk image · Mac OS X 10.4.11 · PowerPC</span>
+      </div>
+      <figure class="shot">
+        <img src="img/g4-chat.jpg" width="560" height="420" alt="G4 Chat screenshot: the Minds window next to a chat window">
+        <figcaption>Minds window with animated glass marbles next to a glossy chat window.</figcaption>
+      </figure>
+    </section>
+
+    <section class="band band-tint" id="how-it-works">
+      <div class="in">
+        <h2>How it works</h2>
+        <p class="lead">Your PowerPC Mac stays completely offline. A Raspberry Pi handles modern TLS, YouTube, audio repackaging, live video streaming, and optional chat over a single isolated Ethernet cable.</p>
+        <div class="diagram-box">
+          <svg viewBox="0 0 760 170" role="img" aria-label="Diagram: PowerPC Mac at 10.77.0.2 connected by Ethernet cable (HTTP only) to Raspberry Pi at 10.77.0.1, which connects over Wi-Fi to the Internet">
+            <rect x="14" y="34" width="190" height="96" rx="10" fill="#f7f9fc" stroke="#6f7c8e" stroke-width="2"/>
+            <text x="109" y="68" text-anchor="middle" font-family="Verdana, sans-serif" font-size="14" font-weight="bold" fill="#1c1c1c">PowerPC Mac</text>
+            <text x="109" y="90" text-anchor="middle" font-family="Verdana, sans-serif" font-size="11" fill="#4a525d">Mac OS X 10.4.11 Tiger</text>
+            <text x="109" y="110" text-anchor="middle" font-family="Courier New, monospace" font-size="11" fill="#1656a8">10.77.0.2 (offline)</text>
+
+            <line x1="204" y1="82" x2="294" y2="82" stroke="#2d6fbd" stroke-width="3"/>
+            <polygon points="294,82 284,76 284,88" fill="#2d6fbd"/>
+            <polygon points="204,82 214,76 214,88" fill="#2d6fbd"/>
+            <text x="249" y="66" text-anchor="middle" font-family="Verdana, sans-serif" font-size="11" font-weight="bold" fill="#1b5fb5">Ethernet cable</text>
+            <text x="249" y="102" text-anchor="middle" font-family="Verdana, sans-serif" font-size="10" fill="#4a525d">HTTP :8080 only</text>
+
+            <rect x="294" y="26" width="206" height="112" rx="10" fill="#edf4fc" stroke="#2d6fbd" stroke-width="2"/>
+            <text x="397" y="58" text-anchor="middle" font-family="Verdana, sans-serif" font-size="14" font-weight="bold" fill="#062547">Raspberry Pi</text>
+            <text x="397" y="80" text-anchor="middle" font-family="Verdana, sans-serif" font-size="11" fill="#2b3a4a">TLS, audio fast-start,</text>
+            <text x="397" y="96" text-anchor="middle" font-family="Verdana, sans-serif" font-size="11" fill="#2b3a4a">240p FLV, firewall, chat</text>
+            <text x="397" y="120" text-anchor="middle" font-family="Courier New, monospace" font-size="11" fill="#1656a8">10.77.0.1 (no routing)</text>
+
+            <line x1="500" y1="82" x2="584" y2="82" stroke="#5b6776" stroke-width="2" stroke-dasharray="6,4"/>
+            <polygon points="584,82 574,76 574,88" fill="#5b6776"/>
+            <text x="542" y="66" text-anchor="middle" font-family="Verdana, sans-serif" font-size="11" font-weight="bold" fill="#3b4552">Wi-Fi</text>
+            <text x="542" y="102" text-anchor="middle" font-family="Verdana, sans-serif" font-size="10" fill="#4a525d">HTTPS / TLS</text>
+
+            <rect x="584" y="34" width="162" height="96" rx="10" fill="#f7f9fc" stroke="#6f7c8e" stroke-width="2"/>
+            <text x="665" y="70" text-anchor="middle" font-family="Verdana, sans-serif" font-size="14" font-weight="bold" fill="#1c1c1c">Internet</text>
+            <text x="665" y="92" text-anchor="middle" font-family="Verdana, sans-serif" font-size="11" fill="#4a525d">YouTube &amp; optional AI</text>
+            <text x="665" y="110" text-anchor="middle" font-family="Verdana, sans-serif" font-size="10" fill="#4a525d">(Pi fetches apps too)</text>
+          </svg>
+        </div>
+      </div>
+    </section>
+
+    <section class="band" id="requirements">
+      <div class="in">
+        <h2>What you need</h2>
+        <p class="lead">No paid account is required to get started: video playback and YouTube Music search both work signed out.</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>For</th>
+                <th>What you need</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Everything</strong></td>
+                <td>A PowerPC Mac with Mac OS X 10.4.11 Tiger, a Raspberry Pi 3, 4 or 5 with its own SD card (8 GB or larger), an Ethernet cable, and Wi-Fi.</td>
+              </tr>
+              <tr>
+                <td><strong>Music search &amp; video</strong></td>
+                <td>Nothing more. Without signing in, G4 Video plays YouTube videos and channels, and G4 Music searches and plays songs at 128 kbps.</td>
+              </tr>
+              <tr>
+                <td><strong>Your own playlists &amp; 256 kbps</strong></td>
+                <td>A YouTube login for your library playlists, and a paid YouTube Premium subscription for 256 kbps AAC audio. Signing in uses <strong>Firefox on a second computer</strong> (one command hands only YouTube cookies to the Pi).</td>
+              </tr>
+              <tr>
+                <td><strong>G4 Chat (optional)</strong></td>
+                <td>A personal Google account with access to Antigravity CLI (<code>agy</code>); tested with a Google AI subscription. Its usage limits are shared with other use of that account. <strong>Other AI providers can be added</strong> — see the <a href="https://github.com/fhoeg/sunflower/blob/v2.0/docs/developers.md">developer guide</a>.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="band band-tint" id="steps">
+      <div class="in">
+        <h2>Up and running in five steps</h2>
+        <p class="lead">No Terminal and no Xcode needed on the Mac.</p>
+        <div class="cards">
+          <div class="card">
+            <span class="step-num">1</span>
+            <h3>Flash a card</h3>
+            <p>Install Raspberry Pi OS Lite (64-bit) on a dedicated SD card for your Pi 3, 4 or 5.</p>
+          </div>
+          <div class="card">
+            <span class="step-num">2</span>
+            <h3>Run setup</h3>
+            <p>Clone Sunflower on the Pi and run <code>./setup.sh</code>. The Pi downloads the three Mac apps and MPlayer for you.</p>
+          </div>
+          <div class="card">
+            <span class="step-num">3</span>
+            <h3>Connect</h3>
+            <p>Set manual IP <code>10.77.0.2</code> on the Mac and plug in one Ethernet cable to the Pi.</p>
+          </div>
+          <div class="card">
+            <span class="step-num">4</span>
+            <h3>Drag and drop</h3>
+            <p>Open <code>http://10.77.0.1:8080/</code> in Safari on the Mac, click <strong>Get the apps</strong>, and drag them to Applications.</p>
+          </div>
+          <div class="card">
+            <span class="step-num">5</span>
+            <h3>Get MPlayer &amp; chat</h3>
+            <p>Open G4 Video and click <strong>Get MPlayer</strong>. Optional: sign in with Firefox or run <code>./setup.sh chat</code> on the Pi.</p>
+          </div>
+        </div>
+        <p class="center-cta"><a class="btn" href="setup.html">Full setup guide</a></p>
+      </div>
+    </section>
+
+    <section class="band" id="download">
+      <div class="in">
+        <h2>Download (Sunflower v2.0)</h2>
+        <div class="notice-box">
+          <strong>Your Raspberry Pi gets these for you.</strong> Because your Tiger Mac stays offline, <code>./setup.sh</code> automatically downloads all three disk images, checks their SHA-256 checksums, and puts them on the Pi's local page at <code>http://10.77.0.1:8080/</code>. Use the direct links below if you prefer to copy them over on a USB stick.
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Application</th>
+                <th>Version</th>
+                <th>Size</th>
+                <th>SHA-256</th>
+                <th>Disk image</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>G4 Music</strong></td>
+                <td>1.2.0</td>
+                <td>142 KB</td>
+                <td class="sha">2054f13b09032f1b67eab8ae49267c9cde79daa03ed60e38f8774c58bc288c69</td>
+                <td><a class="btn" href="https://github.com/fhoeg/sunflower/releases/download/v2.0/G4-Music-1.2.0.dmg">G4-Music-1.2.0.dmg</a></td>
+              </tr>
+              <tr>
+                <td><strong>G4 Video</strong><br><span class="meta-note">Without MPlayer</span></td>
+                <td>1.1.0</td>
+                <td>140 KB</td>
+                <td class="sha">b55df2de911f69c1c1c639bd07678bd4b078a714aa46e47042afe6f72014ec03</td>
+                <td><a class="btn" href="https://github.com/fhoeg/sunflower/releases/download/v2.0/G4-Video-1.1.0.dmg">G4-Video-1.1.0.dmg</a></td>
+              </tr>
+              <tr>
+                <td><strong>G4 Chat</strong></td>
+                <td>1.1.0</td>
+                <td>3.3 MB</td>
+                <td class="sha">161e012e72da9c50034eafede5c8c08aeb9b05501c8d9fecaf64ddcf138c205b</td>
+                <td><a class="btn" href="https://github.com/fhoeg/sunflower/releases/download/v2.0/G4-Chat-1.1.0.dmg">G4-Chat-1.1.0.dmg</a></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="center-cta">
+          <a href="https://github.com/fhoeg/sunflower/tree/v2.0">Source code for tag v2.0 (GPL-2.0-or-later)</a>
+          &nbsp;·&nbsp;
+          <a href="setup.html#build-from-source">Build from source on Tiger with Xcode 2.5</a>
+        </p>
+      </div>
+    </section>
+
+    <section class="band band-tint" id="good-to-know">
+      <div class="in">
+        <h2>Good to know</h2>
+        <ul class="notes-list">
+          <li><strong>Tested hardware:</strong> Tested only on one iMac G4 800 MHz with Mac OS X 10.4.11 Tiger, paired with a Raspberry Pi 3 and a Raspberry Pi 5. Other G4 Macs and Pi 4 should work; G3, G5, and Leopard are untested.</li>
+          <li><strong>Song startup time:</strong> An uncached song takes about 45 seconds before playback starts, because the Pi downloads and repackages the MP4 with Fast Start for QuickTime 7 first. Cached and prefetched tracks start right away.</li>
+          <li><strong>YouTube terms:</strong> YouTube's terms of service forbid automated access and downloading without permission. Google may limit or close the account used. Use at your own risk, and never with an account you cannot afford to lose.</li>
+          <li><strong>Saving playlists:</strong> "Save to YouTube Music" writes only to your own signed-in account, only after you click the button and confirm a dialog naming your account, and always as a private playlist.</li>
+          <li><strong>Chat privacy &amp; limits:</strong> Chat messages go to Google through your own Antigravity CLI account (whose limits are shared with your other use). When music and video control is turned on for a Mind, the current song title, artist, play state, volume, and local playlist names are sent too.</li>
+        </ul>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <p>
+      <a href="https://github.com/fhoeg/sunflower">Source on GitHub</a>
+      &nbsp;·&nbsp;
+      <a href="https://github.com/fhoeg/sunflower/blob/v2.0/LICENSE">GPL-2.0-or-later License</a>
+      &nbsp;·&nbsp;
+      <a href="https://github.com/fhoeg/sunflower/blob/v2.0/docs/developers.md">Developer Guide</a>
+      &nbsp;·&nbsp;
+      <a href="setup.html">Setup Guide</a>
+    </p>
+    <p>G4 Video uses MPlayer (GPL-2.0, fetched directly from upstream by your Pi). Sample video: Big Buck Bunny by the Blender Foundation (CC BY 3.0).</p>
+    <p><strong>Not affiliated with Apple, Google or YouTube.</strong> Shared as is, without warranty.</p>
+  </footer>
+</body>
+</html>

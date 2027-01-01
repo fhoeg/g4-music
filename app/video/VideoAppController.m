@@ -3,6 +3,7 @@
  */
 
 #import "VideoAppController.h"
+#import "G4IPC.h"
 #import <Carbon/Carbon.h>
 #include <math.h>
 
@@ -48,6 +49,12 @@ static const CGFloat kG4VideoFullScreenBarHeight = 56.0;
 - (void)_addTimerToAllModes:(NSTimer *)timer;
 - (void)_requestThumbsForCurrentList;
 - (NSDictionary *)_cellObjectForRow:(NSInteger)row;
+- (void)_postReadyState:(BOOL)ready;
+- (void)_handleDistributedCommandNote:(NSNotification *)note;
+- (void)_handleDistributedPingNote:(NSNotification *)note;
+- (void)_checkMPlayerAtLaunch:(NSTimer *)timer;
+- (void)_showMPlayerProgressWindowWithMessage:(NSString *)message progress:(double)pct;
+- (void)_closeMPlayerProgressWindow;
 @end
 
 @implementation VideoAppController
@@ -147,11 +154,35 @@ static const CGFloat kG4VideoFullScreenBarHeight = 56.0;
         _textSetCount = 0;
         _tableReloadCount = 0;
         _rowRedrawCount = 0;
+        _ipcRegistered = NO;
+
+        _mplayerInstaller = nil;
+        _pendingPlayVideo = nil;
+        _launchMPlayerTimer = nil;
+        _mplayerProgressWindow = nil;
+        _mplayerProgressLabel = nil;
+        _mplayerProgressBar = nil;
+        _mplayerCancelButton = nil;
+        _mplayerPromptCount = 0;
+        _testMPlayerPromptChoice = -1;
+        _lastMPlayerErrorCode = nil;
+        _lastMPlayerErrorMessage = nil;
     }
     return self;
 }
 
 - (void)dealloc {
+    [self unregisterIPC];
+    if (_launchMPlayerTimer != nil) {
+        [_launchMPlayerTimer invalidate];
+        [_launchMPlayerTimer release];
+        _launchMPlayerTimer = nil;
+    }
+    [self cancelGettingMPlayer:nil];
+    [self _closeMPlayerProgressWindow];
+    [_pendingPlayVideo release];
+    [_lastMPlayerErrorCode release];
+    [_lastMPlayerErrorMessage release];
     [self _cancelPendingJump];
     [self _stopPerfTimer];
     [self exitFullScreen];
@@ -989,10 +1020,31 @@ static const CGFloat kG4VideoFullScreenBarHeight = 56.0;
     [_window makeKeyAndOrderFront:nil];
     [_window makeFirstResponder:_searchField];
     [NSApp activateIgnoringOtherApps:YES];
+    [self registerIPC];
+    if (![self hasUsableMPlayer]) {
+        if (_launchMPlayerTimer != nil) {
+            [_launchMPlayerTimer invalidate];
+            [_launchMPlayerTimer release];
+            _launchMPlayerTimer = nil;
+        }
+        _launchMPlayerTimer = [[NSTimer timerWithTimeInterval:0.05
+                                                       target:self
+                                                     selector:@selector(_checkMPlayerAtLaunch:)
+                                                     userInfo:nil
+                                                      repeats:NO] retain];
+        [self _addTimerToAllModes:_launchMPlayerTimer];
+    }
 }
 
 - (void)applicationWillTerminate:(NSNotification *)note {
     (void)note;
+    [self unregisterIPC];
+    if (_launchMPlayerTimer != nil) {
+        [_launchMPlayerTimer invalidate];
+        [_launchMPlayerTimer release];
+        _launchMPlayerTimer = nil;
+    }
+    [self cancelGettingMPlayer:nil];
     [self _cancelPendingJump];
     [self _stopPerfTimer];
     [self exitFullScreen];
@@ -1006,6 +1058,12 @@ static const CGFloat kG4VideoFullScreenBarHeight = 56.0;
 
 - (void)windowWillClose:(NSNotification *)note {
     if ([note object] == _window) {
+        if (_launchMPlayerTimer != nil) {
+            [_launchMPlayerTimer invalidate];
+            [_launchMPlayerTimer release];
+            _launchMPlayerTimer = nil;
+        }
+        [self cancelGettingMPlayer:nil];
         [self _cancelPendingJump];
         [self _stopPerfTimer];
         [self exitFullScreen];
@@ -1348,6 +1406,10 @@ static const CGFloat kG4VideoFullScreenBarHeight = 56.0;
     }
 
     [self _cancelPendingJump];
+    if (![self hasUsableMPlayer]) {
+        [self promptForMPlayerWithPendingVideo:item];
+        return;
+    }
     [_player playVideo:item];
 }
 
@@ -1360,6 +1422,18 @@ static const CGFloat kG4VideoFullScreenBarHeight = 56.0;
 - (void)playPauseClicked:(id)sender {
     (void)sender;
     [self _cancelPendingJump];
+    if ([_player state] == G4VideoStateStopped && ![self hasUsableMPlayer]) {
+        NSDictionary *pending = [_player currentVideo];
+        if (pending == nil && _resultsTable != nil) {
+            NSInteger sel = [_resultsTable selectedRow];
+            if (sel >= 0 && sel < [_list numberOfRows] && ![_list isShowMoreRow:sel]
+                && ![_list isShowingChannels]) {
+                pending = [_list itemAtRow:sel];
+            }
+        }
+        [self promptForMPlayerWithPendingVideo:pending];
+        return;
+    }
     [_player togglePlayPause];
 }
 
@@ -2515,6 +2589,342 @@ static const CGFloat kG4VideoFullScreenBarHeight = 56.0;
     (void)tableView;
     (void)tableColumn;
     return [self _cellObjectForRow:row];
+}
+
+/* --- Distributed IPC (G4 Chat video_search) --- */
+
+- (void)_postReadyState:(BOOL)ready {
+    NSDictionary *info = [NSDictionary dictionaryWithObjectsAndKeys:
+        [NSNumber numberWithBool:ready], @"ready",
+        nil];
+    [[NSDistributedNotificationCenter defaultCenter]
+        postNotificationName:G4_IPC_VIDEO_STATE_NOTE
+                      object:nil
+                    userInfo:info
+          deliverImmediately:YES];
+}
+
+- (void)registerIPC {
+    NSDistributedNotificationCenter *dnc;
+
+    if (_ipcRegistered) {
+        return;
+    }
+    dnc = [NSDistributedNotificationCenter defaultCenter];
+    [dnc addObserver:self
+            selector:@selector(_handleDistributedCommandNote:)
+                name:G4_IPC_VIDEO_COMMAND_NOTE
+              object:nil
+  suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+    [dnc addObserver:self
+            selector:@selector(_handleDistributedPingNote:)
+                name:G4_IPC_VIDEO_PING_NOTE
+              object:nil
+  suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+    _ipcRegistered = YES;
+    [self _postReadyState:YES];
+}
+
+- (void)unregisterIPC {
+    if (!_ipcRegistered) {
+        return;
+    }
+    _ipcRegistered = NO;
+    [[NSDistributedNotificationCenter defaultCenter] removeObserver:self];
+    [self _postReadyState:NO];
+}
+
+- (void)_handleDistributedPingNote:(NSNotification *)note {
+    (void)note;
+    if (_ipcRegistered) {
+        [self _postReadyState:YES];
+    }
+}
+
+- (void)_handleDistributedCommandNote:(NSNotification *)note {
+    if (note == nil) {
+        return;
+    }
+    [self handleRemoteCommandDictionary:[note userInfo]];
+}
+
+- (BOOL)handleRemoteCommandDictionary:(NSDictionary *)info {
+    NSString *query = nil;
+
+    if (!G4IPCValidateVideoCommand(info, &query)) {
+        return NO;
+    }
+
+    G4LogWrite(@"ipc_command action=video_search");
+    if (_isFullScreen) {
+        [self exitFullScreen];
+    }
+    [self performSearchWithQuery:query channels:NO];
+    if (_window != nil) {
+        [_window makeKeyAndOrderFront:nil];
+    }
+    return YES;
+}
+
+/* --- On-demand MPlayer installer --- */
+
+- (BOOL)hasUsableMPlayer {
+    NSFileManager *fm;
+    NSString *path;
+
+    fm = [NSFileManager defaultManager];
+    path = [_player mplayerPath];
+    if (path != nil && [path length] > 0 && [fm isExecutableFileAtPath:path]) {
+        return YES;
+    }
+    path = [MPlayerTask defaultMPlayerPath];
+    if (path != nil && [path length] > 0 && [fm isExecutableFileAtPath:path]) {
+        [_player setMPlayerPath:path];
+        return YES;
+    }
+    return NO;
+}
+
+- (NSWindow *)mplayerProgressWindow { return _mplayerProgressWindow; }
+- (NSInteger)mplayerPromptCount { return _mplayerPromptCount; }
+- (NSString *)lastMPlayerErrorCode { return _lastMPlayerErrorCode; }
+- (NSString *)lastMPlayerErrorMessage { return _lastMPlayerErrorMessage; }
+
+- (void)setTestMPlayerPromptChoice:(NSInteger)choice {
+    _testMPlayerPromptChoice = choice;
+}
+
+- (BOOL)isGettingMPlayer {
+    return (_mplayerInstaller != nil && [_mplayerInstaller isRunning]);
+}
+
+- (void)_checkMPlayerAtLaunch:(NSTimer *)timer {
+    (void)timer;
+    if (_launchMPlayerTimer != nil) {
+        [_launchMPlayerTimer invalidate];
+        [_launchMPlayerTimer release];
+        _launchMPlayerTimer = nil;
+    }
+    if (![self hasUsableMPlayer]) {
+        [self promptForMPlayerWithPendingVideo:nil];
+    }
+}
+
+- (void)promptForMPlayerWithPendingVideo:(NSDictionary *)video {
+    NSInteger answer;
+
+    if ([self hasUsableMPlayer]) {
+        if (video != nil) {
+            [_player playVideo:video];
+        }
+        return;
+    }
+
+    if (_pendingPlayVideo != video) {
+        [_pendingPlayVideo release];
+        _pendingPlayVideo = [video retain];
+    }
+
+    if ([self isGettingMPlayer]) {
+        if (_mplayerProgressWindow != nil) {
+            [_mplayerProgressWindow makeKeyAndOrderFront:nil];
+        }
+        return;
+    }
+
+    _mplayerPromptCount += 1;
+    if (_testMPlayerPromptChoice >= 0) {
+        answer = (_testMPlayerPromptChoice > 0) ? NSAlertDefaultReturn : 0;
+    } else {
+        answer = (NSInteger)NSRunAlertPanel(
+            @"MPlayer Required",
+            @"G4 Video needs the free player MPlayer (18 MB). Your Raspberry Pi has it ready.",
+            @"Get MPlayer",
+            @"Not Now",
+            nil);
+    }
+
+    if (answer == NSAlertDefaultReturn) {
+        [self startGettingMPlayer];
+    } else {
+        [_pendingPlayVideo release];
+        _pendingPlayVideo = nil;
+        [self _setStatus:@"MPlayer is needed to play videos." isError:NO];
+    }
+}
+
+- (void)_showMPlayerProgressWindowWithMessage:(NSString *)message progress:(double)pct {
+    NSView *content;
+    NSRect winRect;
+
+    if (_mplayerProgressWindow == nil) {
+        winRect = NSMakeRect(0.0, 0.0, 420.0, 114.0);
+        _mplayerProgressWindow = [[NSWindow alloc]
+            initWithContentRect:winRect
+                      styleMask:(NSTitledWindowMask | NSMiniaturizableWindowMask)
+                        backing:NSBackingStoreBuffered
+                          defer:NO];
+        [_mplayerProgressWindow setTitle:@"Getting MPlayer"];
+        [_mplayerProgressWindow setReleasedWhenClosed:NO];
+        [_mplayerProgressWindow center];
+
+        content = [_mplayerProgressWindow contentView];
+
+        _mplayerProgressLabel = [self _makeLabelWithFrame:NSMakeRect(18.0, 74.0, 384.0, 20.0)
+                                                     font:[NSFont systemFontOfSize:12.0]
+                                                    align:NSLeftTextAlignment];
+        [_mplayerProgressLabel setTextColor:[NSColor colorWithCalibratedWhite:0.12 alpha:1.0]];
+        [content addSubview:_mplayerProgressLabel];
+
+        _mplayerProgressBar = [[[NSProgressIndicator alloc]
+            initWithFrame:NSMakeRect(18.0, 48.0, 384.0, 16.0)] autorelease];
+        [_mplayerProgressBar setStyle:NSProgressIndicatorBarStyle];
+        [_mplayerProgressBar setIndeterminate:NO];
+        [_mplayerProgressBar setMinValue:0.0];
+        [_mplayerProgressBar setMaxValue:100.0];
+        [_mplayerProgressBar setDoubleValue:5.0];
+        [content addSubview:_mplayerProgressBar];
+
+        _mplayerCancelButton = [[[NSButton alloc]
+            initWithFrame:NSMakeRect(314.0, 14.0, 88.0, 24.0)] autorelease];
+        [_mplayerCancelButton setTitle:@"Cancel"];
+        [_mplayerCancelButton setButtonType:NSMomentaryPushInButton];
+        [_mplayerCancelButton setBezelStyle:NSTexturedRoundedBezelStyle];
+        [_mplayerCancelButton setTarget:self];
+        [_mplayerCancelButton setAction:@selector(cancelGettingMPlayer:)];
+        [content addSubview:_mplayerCancelButton];
+    }
+
+    if (message != nil) {
+        [_mplayerProgressLabel setStringValue:message];
+    }
+    [_mplayerProgressBar setDoubleValue:pct];
+    [_mplayerProgressWindow makeKeyAndOrderFront:nil];
+}
+
+- (void)_closeMPlayerProgressWindow {
+    if (_mplayerProgressWindow != nil) {
+        [_mplayerProgressWindow orderOut:nil];
+        [_mplayerProgressWindow release];
+        _mplayerProgressWindow = nil;
+        _mplayerProgressLabel = nil;
+        _mplayerProgressBar = nil;
+        _mplayerCancelButton = nil;
+    }
+}
+
+- (void)startGettingMPlayer {
+    NSString *scriptPath;
+    NSString *supportDir;
+    NSString *baseURL;
+
+    if ([self isGettingMPlayer]) {
+        return;
+    }
+    [_lastMPlayerErrorCode release];
+    _lastMPlayerErrorCode = nil;
+    [_lastMPlayerErrorMessage release];
+    _lastMPlayerErrorMessage = nil;
+
+    scriptPath = [G4MPlayerInstaller defaultScriptPath];
+    supportDir = [MPlayerTask mplayerSupportDirectory];
+    baseURL = [_api baseURL];
+
+    [_mplayerInstaller setDelegate:nil];
+    [_mplayerInstaller release];
+    _mplayerInstaller = [[G4MPlayerInstaller alloc] initWithBaseURL:baseURL
+                                                         scriptPath:scriptPath
+                                                         supportDir:supportDir];
+    [_mplayerInstaller setDelegate:self];
+
+    [self _showMPlayerProgressWindowWithMessage:@"Starting MPlayer download..."
+                                       progress:5.0];
+    [self _setStatus:@"Downloading MPlayer from Raspberry Pi..." isError:NO];
+    [_mplayerInstaller start];
+}
+
+- (void)cancelGettingMPlayer:(id)sender {
+    (void)sender;
+    if (_mplayerInstaller != nil) {
+        [_mplayerInstaller cancel];
+    }
+}
+
+- (void)mplayerInstaller:(G4MPlayerInstaller *)installer
+          didUpdateStage:(NSString *)stage
+                 message:(NSString *)message
+                progress:(double)progress {
+    (void)stage;
+    if (installer != _mplayerInstaller) {
+        return;
+    }
+    [self _showMPlayerProgressWindowWithMessage:message progress:progress];
+    [self _setStatus:message isError:NO];
+}
+
+- (void)mplayerInstaller:(G4MPlayerInstaller *)installer
+       didFinishWithPath:(NSString *)mplayerPath {
+    NSDictionary *pending;
+
+    if (installer != _mplayerInstaller) {
+        return;
+    }
+    [self _closeMPlayerProgressWindow];
+    [_mplayerInstaller setDelegate:nil];
+    [_mplayerInstaller release];
+    _mplayerInstaller = nil;
+
+    [_player setMPlayerPath:mplayerPath];
+    [self _setStatus:@"MPlayer is ready." isError:NO];
+
+    pending = _pendingPlayVideo;
+    _pendingPlayVideo = nil;
+    if (pending != nil) {
+        [_player playVideo:pending];
+        [pending release];
+    }
+}
+
+- (void)mplayerInstaller:(G4MPlayerInstaller *)installer
+         didFailWithCode:(NSString *)code
+                 message:(NSString *)message {
+    NSString *msg;
+
+    if (installer != _mplayerInstaller) {
+        return;
+    }
+    [self _closeMPlayerProgressWindow];
+    [_mplayerInstaller setDelegate:nil];
+    [_mplayerInstaller release];
+    _mplayerInstaller = nil;
+
+    [_pendingPlayVideo release];
+    _pendingPlayVideo = nil;
+
+    msg = (message != nil && [message length] > 0) ? message : @"Could not install MPlayer.";
+    [_lastMPlayerErrorCode release];
+    _lastMPlayerErrorCode = [code copy];
+    [_lastMPlayerErrorMessage release];
+    _lastMPlayerErrorMessage = [msg copy];
+
+    [self _setStatus:msg isError:YES];
+    if (_testMPlayerPromptChoice < 0) {
+        NSRunAlertPanel(@"Could Not Get MPlayer", @"%@", @"OK", nil, nil, msg);
+    }
+}
+
+- (void)mplayerInstallerDidCancel:(G4MPlayerInstaller *)installer {
+    if (installer != _mplayerInstaller) {
+        return;
+    }
+    [self _closeMPlayerProgressWindow];
+    [_mplayerInstaller setDelegate:nil];
+    [_mplayerInstaller release];
+    _mplayerInstaller = nil;
+
+    [_pendingPlayVideo release];
+    _pendingPlayVideo = nil;
+    [self _setStatus:@"MPlayer download cancelled." isError:NO];
 }
 
 @end

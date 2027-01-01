@@ -16,6 +16,7 @@ _BRAND_RE = re.compile(r"\A[A-Za-z0-9_-]{0,80}\Z")
 DEFAULTS = {
     "brand_account": "",
     "signed_out": False,
+    "playlist_save": True,
     "cache_limit_mb": 1000,
     "min_free_mb": 700,
     "prefetch": 2,
@@ -50,6 +51,7 @@ class ServerConfig(object):
         values.update(kw)
         self.brand_account = _validate_brand(values["brand_account"])
         self.signed_out = _validate_bool("signed_out", values["signed_out"])
+        self.playlist_save = _validate_bool("playlist_save", values["playlist_save"])
         self.cache_limit_mb = _validate_int(
             "cache_limit_mb", values["cache_limit_mb"], 1, 1000000)
         self.min_free_mb = _validate_int(

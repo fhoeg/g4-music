@@ -49,7 +49,7 @@ If you do not want to use `tools/login` or Firefox, you can export `cookies.txt`
 On the Pi, run:
 
 ```sh
-cd ~/g4-music
+cd ~/sunflower
 ./setup.sh login
 ```
 

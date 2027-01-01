@@ -429,6 +429,27 @@ class VerifyAndFetchHelpersTests(unittest.TestCase):
         self.assertEqual(info["ARTIST"], "")
         self.assertEqual(info["ALBUM"], "My Album")
 
+    def test_verify_library_save_code_checks_permissions(self):
+        tmp = tempfile.mkdtemp(prefix="g4-verify-lib-")
+        orig_lib = g4_verify.layout.LIB_DIR
+        try:
+            g4_verify.layout.LIB_DIR = tmp
+            # Absent file -> passes silently
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertTrue(g4_verify.check_library_save_code(True))
+            # World-writable file -> fails
+            target = os.path.join(tmp, "librarysave.py")
+            open(target, "w").close()
+            os.chmod(target, 0o666)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertFalse(g4_verify.check_library_save_code(True))
+            self.assertIn("FAIL", buf.getvalue())
+        finally:
+            g4_verify.layout.LIB_DIR = orig_lib
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

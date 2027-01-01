@@ -30,4 +30,9 @@ __pycache__/
 # Test fixture with invented cookie values is kept.
 !tests/fixtures/cookies-sample.txt
 
+# Generated ominous marble renders and preview.
+tools/marbles/ominous/strips/
+tools/marbles/ominous/preview.html
+
 .DS_Store
+tools/marbles/ominous/HANDOFF.md

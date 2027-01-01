@@ -153,4 +153,55 @@ for label, p in [("music", sys.argv[1]), ("video", sys.argv[2])]:
     print("window PNG (%s): OK (%s, %d bytes)" % (label, p, len(data)))
 ' "$PNG_OUT" "$VIDEO_PNG_OUT"
 
+CHAT_DIR="$APP_DIR/chat"
+if [ -d "$CHAT_DIR" ]; then
+  echo "=== [chat] Tiger 10.4 availability, compile, and unit tests ==="
+  python3 -c '
+import glob, os, sys
+sys.path.insert(0, sys.argv[1])
+import check_tiger
+chat_dir = sys.argv[2]
+errs = []
+for path in sorted(glob.glob(os.path.join(chat_dir, "*.h")) + glob.glob(os.path.join(chat_dir, "*.m"))):
+    fname = os.path.basename(path)
+    raw = open(path, "rb").read()
+    for off, b in enumerate(raw):
+        if b >= 128:
+            errs.append("%s:%d: non-ASCII byte 0x%02x" % (fname, raw[:off].count(b"\n") + 1, b))
+            break
+    cleaned = check_tiger.strip_comments_and_strings(raw.decode("ascii", errors="replace"))
+    for desc, pat in check_tiger.FORBIDDEN_PATTERNS:
+        for m in pat.finditer(cleaned):
+            errs.append("%s:%d: forbidden feature: %s" % (fname, check_tiger.line_no_at(cleaned, m.start()), desc))
+    check_tiger.check_ivars(fname, cleaned, errs)
+if errs:
+    for e in errs: print("FAIL:", e, file=sys.stderr)
+    sys.exit(1)
+print("chat ASCII/ObjC1.0/ivar check: OK")
+' "$HERE" "$CHAT_DIR"
+
+  clang -fsyntax-only -arch x86_64 -mmacosx-version-min=10.4 \
+    -Wunguarded-availability -Werror=unguarded-availability \
+    -Wno-deprecated-declarations -fno-objc-arc \
+    -I"$APP_DIR" -I"$CHAT_DIR" \
+    "$APP_DIR/Api.m" "$CHAT_DIR"/*.m
+  echo "availability 10.4 (chat): OK"
+
+  clang -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations \
+    -fno-objc-arc \
+    -I"$APP_DIR" -I"$CHAT_DIR" \
+    "$APP_DIR/Api.m" "$CHAT_DIR"/*.m \
+    -o "$TMP/G4Chat-prod" \
+    -framework Cocoa -framework CoreServices
+  echo "compile (chat): OK"
+
+  clang -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations \
+    -fno-objc-arc -DG4_TESTING \
+    -I"$APP_DIR" -I"$CHAT_DIR" \
+    "$APP_DIR/Api.m" "$CHAT_DIR"/*.m "$HERE/test_chat.m" \
+    -o "$TMP/test_chat" \
+    -framework Cocoa -framework CoreServices
+  "$TMP/test_chat" -TmpDir "$TMP" -LogPath "$TMP/G4Chat.log" -WindowPNG "$TMP/chat-bubbles.png" -MarblesDir "$CHAT_DIR/marbles"
+fi
+
 echo "=== ALL app/tests/run.sh CHECKS PASSED ==="

@@ -37,7 +37,7 @@ LOST_LOGIN_COOKIES = (
     ".youtube.com\tTRUE\t/\tTRUE\t1893456000\tYSC\tINV-YSC\n"
 )
 
-FELIX_NEW_COOKIES = (
+USER_NEW_COOKIES = (
     "# Netscape HTTP Cookie File\n"
     ".youtube.com\tTRUE\t/\tTRUE\t1893456000\t__Secure-3PAPISID\tINV-FRESH-NEW\n"
     ".youtube.com\tTRUE\t/\tTRUE\t1893456000\tLOGIN_INFO\tINV-FRESH-LOGIN\n"
@@ -113,14 +113,14 @@ class CookieCopyTests(unittest.TestCase):
         # ...meanwhile the user installs a fresh cookie file!
         tmp = self.orig + ".new"
         with open(tmp, "w", encoding="utf-8") as f:
-            f.write(FELIX_NEW_COOKIES)
+            f.write(USER_NEW_COOKIES)
         os.chmod(tmp, 0o600)
         os.replace(tmp, self.orig)
 
         outcome = cookies.commit_cookie_copy(self.orig, copy_path, fp)
         self.assertEqual(outcome, "orig_changed")
         with open(self.orig, "r", encoding="utf-8") as f:
-            self.assertEqual(f.read(), FELIX_NEW_COOKIES)
+            self.assertEqual(f.read(), USER_NEW_COOKIES)
 
     def test_header_only_rewrite_is_treated_as_unchanged(self):
         # yt-dlp rewrites comment headers even when cookies did

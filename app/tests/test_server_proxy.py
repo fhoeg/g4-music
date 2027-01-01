@@ -77,10 +77,15 @@ class InstrumentedServer(object):
         self.delay_playlist = 0.0
         self.delay_playlist_id = ""
         self.delay_search = 0.0
+        self.delay_artist = 0.0
         self.delay_channel = 0.0
+        self.delay_match = 0.0
+        self.fail_match_count = 0
         self.requests = []
         self.in_flight_prepare = 0
         self.max_concurrent_prepare = 0
+        self.in_flight_match = 0
+        self.max_concurrent_match = 0
 
         self.httpd = self._make_httpd(port)
 
@@ -105,7 +110,9 @@ class InstrumentedServer(object):
                         snap = {
                             "ok": True,
                             "max_concurrent_prepare": inst.max_concurrent_prepare,
+                            "max_concurrent_match": inst.max_concurrent_match,
                             "requests": list(inst.requests),
+                            "created_playlists": list(inst.app.data._write_client.created_calls),
                         }
                     self._send_plist(200, snap)
                     return True
@@ -118,11 +125,23 @@ class InstrumentedServer(object):
                         inst.delay_playlist = 0.0
                         inst.delay_playlist_id = ""
                         inst.delay_search = 0.0
+                        inst.delay_artist = 0.0
                         inst.delay_channel = 0.0
+                        inst.delay_match = 0.0
+                        inst.fail_match_count = 0
                         inst.requests = []
                         inst.in_flight_prepare = 0
                         inst.max_concurrent_prepare = 0
+                        inst.in_flight_match = 0
+                        inst.max_concurrent_match = 0
                     inst.app.data.set_dead_login(False)
+                    inst.app.data._write_client.created_calls = []
+                    inst.app.data._write_client.drop_one_on_readback = False
+                    inst.app.data._saved_playlists = {}
+                    if inst.app.library_save is not None:
+                        inst.app.library_save.enabled = True
+                        inst.app.library_save._timestamps = []
+                        inst.app.library_save._requests = {}
                     self._send_plist(200, {"ok": True})
                     return True
                 if parsed.path == "/__test/config":
@@ -130,6 +149,11 @@ class InstrumentedServer(object):
                         if "mode" in qs:
                             inst.mode = qs["mode"][0]
                             inst.app.data.set_dead_login(inst.mode == "dead_login")
+                            if inst.app.library_save is not None:
+                                inst.app.library_save.enabled = (inst.mode != "save_off")
+                            inst.app.data._write_client.drop_one_on_readback = (
+                                inst.mode == "save_drop_one"
+                            )
                         if "delay_prepare" in qs:
                             inst.delay_prepare = float(qs["delay_prepare"][0])
                         if "delay_stream" in qs:
@@ -142,8 +166,14 @@ class InstrumentedServer(object):
                             inst.delay_playlist_id = qs["delay_playlist_id"][0]
                         if "delay_search" in qs:
                             inst.delay_search = float(qs["delay_search"][0])
+                        if "delay_artist" in qs:
+                            inst.delay_artist = float(qs["delay_artist"][0])
                         if "delay_channel" in qs:
                             inst.delay_channel = float(qs["delay_channel"][0])
+                        if "delay_match" in qs:
+                            inst.delay_match = float(qs["delay_match"][0])
+                        if "fail_match_count" in qs:
+                            inst.fail_match_count = int(qs["fail_match_count"][0])
                     self._send_plist(200, {"ok": True})
                     return True
                 return False
@@ -160,6 +190,7 @@ class InstrumentedServer(object):
                     d_pl = inst.delay_playlist
                     d_pl_id = inst.delay_playlist_id
                     d_srch = inst.delay_search
+                    d_art = inst.delay_artist
                     d_chan = inst.delay_channel
                     inst.requests.append({
                         "method": "GET",
@@ -176,6 +207,8 @@ class InstrumentedServer(object):
                         time.sleep(d_pl)
                 if parsed.path == "/api/search" and d_srch > 0.0:
                     time.sleep(d_srch)
+                if parsed.path == "/api/artist" and d_art > 0.0:
+                    time.sleep(d_art)
                 if parsed.path == "/api/channel" and d_chan > 0.0:
                     time.sleep(d_chan)
 
@@ -186,6 +219,20 @@ class InstrumentedServer(object):
                         "signed_out": True,
                         "message": "Playlists need a login. Use Search to play songs, or run ./setup.sh login on the Pi.",
                     })
+                    return
+
+                if mode == "signed_out" and parsed.path == "/api/status":
+                    payload = inst.app.status_payload()
+                    payload["login"] = "signed_out"
+                    payload["can_save_playlists"] = False
+                    payload.pop("account_name", None)
+                    self._send_plist(200, payload)
+                    return
+
+                if mode == "old_server" and parsed.path == "/api/status":
+                    payload = inst.app.status_payload()
+                    payload.pop("can_save_playlists", None)
+                    self._send_plist(200, payload)
                     return
 
                 if mode == "http_401_empty":
@@ -229,10 +276,13 @@ class InstrumentedServer(object):
 
                 is_prepare = (parsed.path == "/api/prepare")
                 is_stream = (parsed.path == "/api/stream")
+                is_match = (parsed.path == "/api/match")
+                fail_match_now = False
                 with inst.lock:
                     mode = inst.mode
                     d_prep = inst.delay_prepare
                     d_stream = inst.delay_stream
+                    d_match = inst.delay_match
                     inst.requests.append({
                         "method": "POST",
                         "path": parsed.path,
@@ -243,12 +293,43 @@ class InstrumentedServer(object):
                         inst.in_flight_prepare += 1
                         if inst.in_flight_prepare > inst.max_concurrent_prepare:
                             inst.max_concurrent_prepare = inst.in_flight_prepare
+                    if is_match:
+                        inst.in_flight_match += 1
+                        if inst.in_flight_match > inst.max_concurrent_match:
+                            inst.max_concurrent_match = inst.in_flight_match
+                        if inst.fail_match_count > 0:
+                            inst.fail_match_count -= 1
+                            fail_match_now = True
 
                 try:
                     if is_prepare and d_prep > 0.0:
                         time.sleep(d_prep)
                     if is_stream and d_stream > 0.0:
                         time.sleep(d_stream)
+                    if is_match and d_match > 0.0:
+                        time.sleep(d_match)
+                    if is_match and fail_match_now:
+                        self._send_plist(503, {
+                            "ok": False,
+                            "error": {
+                                "code": "offline",
+                                "message": "The Pi cannot reach YouTube right now.",
+                            },
+                        })
+                        return
+
+                    if parsed.path == "/api/library/create" and mode == "save_unknown":
+                        self._send_plist(502, {
+                            "ok": False,
+                            "error": {
+                                "code": "save_unknown",
+                                "message": "YouTube did not confirm. Check your playlists before saving again.",
+                            },
+                        })
+                        return
+                    if parsed.path == "/api/library/create" and mode == "save_drop_conn":
+                        self.close_connection = True
+                        return
 
                     if mode == "http_401_empty":
                         self.send_response(401)
@@ -277,6 +358,9 @@ class InstrumentedServer(object):
                     if is_prepare:
                         with inst.lock:
                             inst.in_flight_prepare -= 1
+                    if is_match:
+                        with inst.lock:
+                            inst.in_flight_match -= 1
 
             def log_message(self, fmt, *args):
                 pass

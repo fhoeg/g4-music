@@ -44,11 +44,14 @@ _ITEM_ORDER = {
     "tiger-words": 1,
     "build": 2,
     "video-build": 3,
-    "app-log": 4,
-    "video-log": 5,
-    "crash-log": 6,
-    "video-crash-log": 7,
-    "ps": 8,
+    "chat-build": 4,
+    "app-log": 5,
+    "video-log": 6,
+    "chat-log": 7,
+    "crash-log": 8,
+    "video-crash-log": 9,
+    "chat-crash-log": 10,
+    "ps": 11,
 }
 
 
@@ -278,7 +281,7 @@ def build_parser():
     )
     p.add_argument(
         "--name",
-        help="Select a specific item name (e.g. build, video-build, probe-info, tiger-words, app-log, video-log, crash-log, video-crash-log, ps).",
+        help="Select a specific item name (e.g. build, video-build, chat-build, probe-info, tiger-words, app-log, video-log, chat-log, crash-log, video-crash-log, chat-crash-log, ps).",
     )
     p.add_argument(
         "--raw", action="store_true",

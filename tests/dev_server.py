@@ -50,7 +50,9 @@ import fetchcmd  # noqa: E402
 import fetchqueue  # noqa: E402
 import ids  # noqa: E402
 import layout  # noqa: E402
+import librarysave  # noqa: E402
 import playlists as playlists_mod  # noqa: E402
+import songmatch  # noqa: E402
 import videosearch  # noqa: E402
 import videostream  # noqa: E402
 import ytdata  # noqa: E402
@@ -182,14 +184,64 @@ def _raw_fake_tracks():
     return tracks
 
 
+class _FakeWriteClient(object):
+    """Offline fake ytmusicapi client for dev_server / app tests."""
+
+    def __init__(self, data_svc):
+        self._data = data_svc
+        self.context = {"context": {"user": {}}}
+        self.created_calls = []
+        self.drop_one_on_readback = False
+
+    def create_playlist(self, title, description, privacy_status="PRIVATE", video_ids=None):
+        vids = list(video_ids or [])
+        pid = "PLdevSaved%03d" % (len(self.created_calls) + 1)
+        self.created_calls.append({
+            "id": pid,
+            "title": title,
+            "description": description,
+            "privacy_status": privacy_status,
+            "video_ids": vids,
+        })
+        self._data._saved_playlists[pid] = {
+            "id": pid,
+            "title": title,
+            "video_ids": vids,
+        }
+        return pid
+
+    def get_playlist(self, pid, limit=200):
+        saved = self._data._saved_playlists.get(pid)
+        if saved is None:
+            raise ytdata.YtDataError("not_available")
+        vids = list(saved["video_ids"])
+        if self.drop_one_on_readback and len(vids) > 1:
+            vids = vids[:-1]
+        return {
+            "title": saved["title"],
+            "tracks": [
+                {"videoId": v, "title": "Saved " + v, "isAvailable": True}
+                for v in vids
+            ],
+        }
+
+
 class FakeDataService(object):
     """Offline imitation of ytdata.YtDataService for stage 1."""
 
     def __init__(self, dead_login=False):
         self._lock = threading.Lock()
+        self._api_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._playlists_cache = None
+        self.brand_account = ""
+        self.allow_signed_out = False
+        self._pause_check = None
         self.dead_login = bool(dead_login)
         self.account_name = "Demo User"
         self._tracks = _raw_fake_tracks()
+        self._saved_playlists = {}
+        self._write_client = _FakeWriteClient(self)
         self._long_tracks = [
             {
                 "videoId": "DEVlong%04d" % i,
@@ -226,6 +278,19 @@ class FakeDataService(object):
                 raise ytdata.YtDataError("login_required")
             return self.account_name
 
+    def _get_auth_client_locked(self):
+        with self._lock:
+            if self.dead_login:
+                raise ytdata.YtDataError("login_required")
+        return self._write_client
+
+    def _verify_account_locked(self, client):
+        del client
+        return self.check_login()
+
+    def _handle_rate_limit(self, err):
+        return err
+
     def get_playlists(self, refresh=False):
         with self._lock:
             if self.dead_login:
@@ -235,6 +300,12 @@ class FakeDataService(object):
             {"playlistId": "LM", "title": "Liked Music", "count": 3},
             {"playlistId": "PLdevLong1", "title": "Long Playlist (125)", "count": 125},
         ]
+        for pid, saved in self._saved_playlists.items():
+            raw.append({
+                "playlistId": pid,
+                "title": saved["title"],
+                "count": len(saved["video_ids"]),
+            })
         # Pass through real extract_playlists so LM-first and cleaning are exercised.
         return ytdata.extract_playlists(raw)
 
@@ -253,6 +324,17 @@ class FakeDataService(object):
             raw = {"title": "Long Playlist (125)", "tracks": self._long_tracks}
         elif pid == "OLAK5uy_dev_album1":
             raw = {"title": "Test Tapes (Album)", "tracks": self._tracks[:2]}
+        elif pid == "OLAK5uy_dev_album2":
+            raw = {"title": "L'Estro Armonico", "tracks": [self._tracks[2], self._tracks[0]]}
+        elif pid in self._saved_playlists:
+            saved = self._saved_playlists[pid]
+            raw = {
+                "title": saved["title"],
+                "tracks": [
+                    {"videoId": v, "title": "Saved " + v, "isAvailable": True}
+                    for v in saved["video_ids"]
+                ],
+            }
         else:
             raise ytdata.YtDataError("not_available")
         return ytdata.extract_playlist(raw, pid, cached_ids=cached_ids)
@@ -263,6 +345,217 @@ class FakeDataService(object):
         except Exception:
             return None
 
+    def _raw_artists(self):
+        return [
+            {
+                "browseId": "UCdevVivaldi000000000001",
+                "artist": "Antonio Vivaldi",
+                "thumbnails": [{"url": "https://lh3.googleusercontent.com/secret"}],
+            },
+            {
+                "browseId": "UCdevSynthEns00000000002",
+                "artist": "Synth Ensemble",
+            },
+            {
+                "browseId": "UCdevEmptyArt00000000003",
+                "artist": "Quiet Artist",
+            },
+        ]
+
+    def get_artist(self, artist_id, refresh=False, cached_ids=None):
+        try:
+            cid = ids.parse_channel_id(artist_id)
+        except ids.ChannelIdError:
+            raise ytdata.YtDataError("bad_request", "Invalid artist ID.")
+        if cid == "UCdevPaused0000000000001":
+            raise ytdata.YtDataError("paused")
+        if cid == "UCdevVivaldi000000000001":
+            name = "Antonio Vivaldi"
+            raw_tracks = [
+                {
+                    "videoId": "DEVtrack001",
+                    "title": "Spring",
+                    "artists": [{"name": "Antonio Vivaldi"}],
+                    "album": {"name": "The Four Seasons"},
+                    "duration_seconds": 324,
+                    "isAvailable": True,
+                },
+                {
+                    "videoId": "DEVtrack002",
+                    "title": "Summer",
+                    "artists": [{"name": "Antonio Vivaldi"}],
+                    "album": {"name": "The Four Seasons"},
+                    "duration_seconds": 404,
+                    "isAvailable": True,
+                },
+                {
+                    "videoId": "DEVtrack003",
+                    "title": "Winter",
+                    "artists": [{"name": "Antonio Vivaldi"}],
+                    "album": {"name": "L'Estro Armonico"},
+                    "duration_seconds": 120,
+                    "isAvailable": True,
+                },
+            ]
+            raw_albums = [
+                {
+                    "playlistId": "OLAK5uy_dev_album1",
+                    "title": "The Four Seasons",
+                    "year": "1725",
+                },
+                {
+                    "playlistId": "OLAK5uy_dev_album2",
+                    "title": "L'Estro Armonico",
+                    "year": "1711",
+                },
+            ]
+            return {
+                "id": cid,
+                "name": name,
+                "tracks": ytdata.extract_artist_tracks(raw_tracks, cached_ids=cached_ids),
+                "albums": ytdata.extract_artist_albums(raw_albums, artist_name=name),
+            }
+        if cid == "UCdevSynthEns00000000002":
+            name = "Synth Ensemble"
+            raw_albums = [
+                {
+                    "audioPlaylistId": "OLAK5uy_dev_album1",
+                    "title": "Test Tapes (Album)",
+                    "year": "2023",
+                },
+            ]
+            return {
+                "id": cid,
+                "name": name,
+                "tracks": ytdata.extract_artist_tracks(self._tracks[:2], cached_ids=cached_ids),
+                "albums": ytdata.extract_artist_albums(raw_albums, artist_name=name),
+            }
+        if cid == "UCdevEmptyArt00000000003":
+            return {
+                "id": cid,
+                "name": "Quiet Artist",
+                "tracks": [],
+                "albums": [],
+            }
+        raise ytdata.YtDataError("not_available")
+
+    def _raw_match_catalogue(self):
+        return [
+            {
+                "videoId": "MCHclas0001",
+                "title": "Spring",
+                "artists": [{"name": "Antonio Vivaldi Orchestra"}],
+                "album": {"name": "The Four Seasons"},
+                "duration_seconds": 324,
+                "isAvailable": True,
+            },
+            {
+                "videoId": "MCHclas0002",
+                "title": "Summer",
+                "artists": [{"name": "Antonio Vivaldi Orchestra"}],
+                "album": {"name": "The Four Seasons"},
+                "duration_seconds": 404,
+                "isAvailable": True,
+            },
+            {
+                "videoId": "MCHclas0003",
+                "title": "Brandenburg Concerto No. 3",
+                "artists": [{"name": "Johann Sebastian Bach"}],
+                "album": {"name": "Brandenburg Concertos"},
+                "duration_seconds": 190,
+                "isAvailable": True,
+            },
+            {
+                "videoId": "MCHclas0004",
+                "title": "Moonlight Sonata",
+                "artists": [{"name": "Ludwig van Beethoven"}],
+                "album": {"name": "Piano Sonatas"},
+                "duration_seconds": 562,
+                "isAvailable": True,
+            },
+            {
+                "videoId": "MCHclas0005",
+                "title": "Nocturne Op. 9 No. 2",
+                "artists": [{"name": "Frederic Chopin Trio"}],
+                "album": {"name": "Nocturnes"},
+                "duration_seconds": 420,
+                "isAvailable": True,
+            },
+            {
+                "videoId": "MCHclas0006",
+                "title": "Eine kleine Nachtmusik",
+                "artists": [{"name": "Wolfgang Amadeus Mozart"}],
+                "album": {"name": "Serenades"},
+                "duration_seconds": 660,
+                "isAvailable": True,
+            },
+            {
+                "videoId": "MCHclas0007",
+                "title": "Gymnopedie No. 1",
+                "artists": [{"name": "Erik Satie"}],
+                "album": {"name": "Trois Gymnopedies"},
+                "duration_seconds": 140,
+                "isAvailable": True,
+            },
+            {
+                "videoId": "MCHlong0001",
+                "title": "Long Suite",
+                "artists": [{"name": "Chamber Ensemble"}],
+                "album": {"name": "Extended"},
+                "duration_seconds": 720,
+                "isAvailable": True,
+            },
+            {
+                "videoId": "MCHfill0001",
+                "title": "Five Minute Tune",
+                "artists": [{"name": "Demo Artist"}],
+                "album": {"name": "Demo Album"},
+                "duration_seconds": 300,
+                "isAvailable": True,
+            },
+            {
+                "videoId": "MCHfill0002",
+                "title": "Five Minute Tune Two",
+                "artists": [{"name": "Demo Artist"}],
+                "album": {"name": "Demo Album"},
+                "duration_seconds": 300,
+                "isAvailable": True,
+            },
+            {
+                "videoId": "MCHfill0003",
+                "title": "Four Minute Tune",
+                "artists": [{"name": "Demo Artist"}],
+                "album": {"name": "Demo Album"},
+                "duration_seconds": 240,
+                "isAvailable": True,
+            },
+        ]
+
+    def match_song(self, artist, title, cached_ids=None):
+        if not isinstance(artist, str) or ids.has_control_chars(artist):
+            raise ytdata.YtDataError("bad_request", "Invalid artist.")
+        if not isinstance(title, str) or ids.has_control_chars(title):
+            raise ytdata.YtDataError("bad_request", "Invalid title.")
+        clean_artist = artist.strip()
+        clean_title = title.strip()
+        if not clean_artist or len(clean_artist) > ytdata.MATCH_MAX_ARTIST_CHARS:
+            raise ytdata.YtDataError("bad_request", "Invalid artist length.")
+        if not clean_title or len(clean_title) > ytdata.MATCH_MAX_TITLE_CHARS:
+            raise ytdata.YtDataError("bad_request", "Invalid title length.")
+        if clean_title.startswith("trigger:"):
+            code = clean_title.split(":", 1)[1].strip()
+            if code in ytdata.ERROR_HTTP_STATUS:
+                raise ytdata.YtDataError(code)
+        candidates = [
+            ytdata.extract_track(item, cached_ids=cached_ids)
+            for item in self._raw_match_catalogue() + self._tracks
+        ]
+        candidates = [c for c in candidates if c is not None]
+        matched = songmatch.match_track(clean_artist, clean_title, candidates)
+        if matched is None:
+            return {"found": False}
+        return {"found": True, "track": matched}
+
     def search(self, query, kind="songs", cached_ids=None):
         q = ids.validate_search_query(query)
         if kind not in ytdata.VALID_SEARCH_KINDS:
@@ -271,6 +564,13 @@ class FakeDataService(object):
             code = q.split(":", 1)[1].strip()
             if code in ytdata.ERROR_HTTP_STATUS:
                 raise ytdata.YtDataError(code)
+        if kind == "artists":
+            ql = q.lower()
+            raw_artists = self._raw_artists()
+            matches = [a for a in raw_artists if ql in a["artist"].lower()]
+            if not matches:
+                matches = raw_artists
+            return ytdata.extract_search_results(matches, "artists", cached_ids=cached_ids)
         with self._lock:
             if self.dead_login:
                 raise ytdata.YtDataError("login_required")
@@ -889,6 +1189,12 @@ def build_stage1_app(data_dir, fake_delay=0.2, dead_login=False,
     )
     video_search = FakeVideoSearchService()
     video_stream = FakeVideoStreamService()
+    lib_save = librarysave.LibrarySaveService(
+        data_service=data_svc,
+        state_path=os.path.join(data_dir, "library-save-state.json"),
+        enabled=bool(cfg.playlist_save),
+        log_fn=log_fn,
+    )
     return server_mod.G4App(
         cfg, data_svc, cache_mgr, queue,
         versions={"yt_dlp": "dev-fake", "ytmusicapi": "dev-fake"},
@@ -896,6 +1202,7 @@ def build_stage1_app(data_dir, fake_delay=0.2, dead_login=False,
         log_fn=log_fn,
         video_search=video_search,
         video_stream=video_stream,
+        library_save=lib_save,
     )
 
 

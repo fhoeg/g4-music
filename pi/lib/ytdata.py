@@ -22,9 +22,11 @@ import os
 import re
 import threading
 import time
+from collections import OrderedDict
 
 import cookies as cookies_mod
 import ids
+import songmatch
 
 ORIGIN = "https://music.youtube.com"
 BROWSER_USER_AGENT = (
@@ -46,6 +48,8 @@ ERROR_HTTP_STATUS = {
     "login_required": 401,
     "not_available": 404,
     "paused": 429,
+    "save_refused": 409,
+    "save_unknown": 502,
     "offline": 503,
     "youtube_changed": 502,
     "disk_full": 507,
@@ -60,13 +64,25 @@ DEFAULT_ERROR_MESSAGES = {
         "this country)."
     ),
     "paused": "YouTube or the safety stop is slowing us down; try again later.",
+    "save_refused": "Could not save playlist; nothing was created.",
+    "save_unknown": "YouTube did not confirm. Check your playlists before saving again.",
     "offline": "The Pi cannot reach YouTube right now.",
     "youtube_changed": "YouTube returned an unexpected answer; run g4-update.",
     "disk_full": "The Pi's storage is full; free space is below the safety limit.",
     "internal": "An internal error occurred on the Pi.",
 }
 
-VALID_SEARCH_KINDS = ("songs", "videos", "albums")
+VALID_SEARCH_KINDS = ("songs", "videos", "albums", "artists")
+
+ARTIST_TRACKS_LIMIT = 100
+ARTIST_ALBUMS_LIMIT = 100
+ARTIST_SONGS_REQUEST_LIMIT = 1
+
+MATCH_CACHE_TTL_SECONDS = 3600
+MATCH_CACHE_MAX_ENTRIES = 1000
+MATCH_MAX_PER_HOUR = 150
+MATCH_MAX_ARTIST_CHARS = 80
+MATCH_MAX_TITLE_CHARS = 120
 
 _DIGITS_RE = re.compile(r"[0-9]+")
 
@@ -340,16 +356,20 @@ def extract_playlist(raw_playlist, playlist_id, cached_ids=None, limit=2000):
     }
 
 
-def extract_album(raw_item):
-    """Copy only allowed album search fields (id is the playlistId)."""
+def extract_album(raw_item, default_artist=None):
+    """Copy only allowed album fields (id is playlistId or audioPlaylistId)."""
     if not isinstance(raw_item, dict):
         return None
     pid = raw_item.get("playlistId")
+    if not ids.is_playlist_id(pid):
+        pid = raw_item.get("audioPlaylistId")
     if not ids.is_playlist_id(pid):
         return None
     title = ids.clean_text(raw_item.get("title")) or pid
     entry = {"id": pid, "title": title}
     artist = _join_artists(raw_item.get("artists"))
+    if not artist and default_artist:
+        artist = ids.clean_text(default_artist)
     if artist:
         entry["artist"] = artist
     year = ids.clean_text(raw_item.get("year"))
@@ -358,8 +378,55 @@ def extract_album(raw_item):
     return entry
 
 
+def extract_artist_result(raw_item):
+    """Copy only allowed artist search fields ({id, name})."""
+    if not isinstance(raw_item, dict):
+        return None
+    bid = raw_item.get("browseId")
+    if not ids.is_channel_id(bid):
+        return None
+    name = ids.clean_text(raw_item.get("artist"))
+    if not name:
+        name = _join_artists(raw_item.get("artists"))
+    if not name:
+        name = ids.clean_text(raw_item.get("name"))
+    if not name:
+        name = bid
+    return {"id": bid, "name": name}
+
+
+def extract_artist_tracks(raw_list, cached_ids=None, limit=ARTIST_TRACKS_LIMIT):
+    """Extract up to `limit` clean tracks for an artist page."""
+    if not isinstance(raw_list, list):
+        return []
+    tracks = []
+    for item in raw_list:
+        if len(tracks) >= limit:
+            break
+        t = extract_track(item, cached_ids=cached_ids)
+        if t is not None:
+            tracks.append(t)
+    return tracks
+
+
+def extract_artist_albums(raw_list, artist_name="", limit=ARTIST_ALBUMS_LIMIT):
+    """Extract up to `limit` deduplicated albums for an artist page."""
+    if not isinstance(raw_list, list):
+        return []
+    seen = set()
+    albums = []
+    for item in raw_list:
+        if len(albums) >= limit:
+            break
+        entry = extract_album(item, default_artist=artist_name)
+        if entry is not None and entry["id"] not in seen:
+            seen.add(entry["id"])
+            albums.append(entry)
+    return albums
+
+
 def extract_search_results(raw_list, kind, cached_ids=None):
-    """Extract search results for songs, videos, or albums."""
+    """Extract search results for songs, videos, albums, or artists."""
     if kind not in VALID_SEARCH_KINDS:
         raise YtDataError("bad_request", "Invalid search kind.")
     if not isinstance(raw_list, list):
@@ -369,6 +436,13 @@ def extract_search_results(raw_list, kind, cached_ids=None):
         seen = set()
         for item in raw_list:
             entry = extract_album(item)
+            if entry is not None and entry["id"] not in seen:
+                seen.add(entry["id"])
+                results.append(entry)
+    elif kind == "artists":
+        seen = set()
+        for item in raw_list:
+            entry = extract_artist_result(item)
             if entry is not None and entry["id"] not in seen:
                 seen.add(entry["id"])
                 results.append(entry)
@@ -472,6 +546,9 @@ class YtDataService(object):
         # Memory cache: key -> (stored_at_monotonic, value)
         self._playlists_cache = None
         self._playlist_cache = {}       # playlist_id -> (stored_at, dict)
+        self._artist_cache = {}         # artist_id -> (stored_at, dict)
+        self._match_cache = OrderedDict()  # (norm_artist, norm_title) -> (stored_at, track_or_None)
+        self._match_times = []          # monotonic timestamps of uncached match requests
 
     def _current_token(self):
         return cookies_mod.file_token(self.cookie_path)
@@ -705,7 +782,7 @@ class YtDataService(object):
             return entry[1]
 
     def search(self, query, kind="songs", cached_ids=None):
-        """Search YouTube Music for songs, videos, or albums."""
+        """Search YouTube Music for songs, videos, albums, or artists."""
         q = ids.validate_search_query(query)
         if kind not in VALID_SEARCH_KINDS:
             raise YtDataError("bad_request", "Invalid search kind.")
@@ -713,14 +790,18 @@ class YtDataService(object):
             until_wall = self._pause_check()
             if until_wall is not None:
                 raise YtDataError("paused", format_paused_message(until_wall))
-        with self._state_lock:
-            self._sync_cookie_token_locked()
-            if not self.allow_signed_out and self._login_state == "login_required":
-                raise YtDataError("login_required")
+        use_public = (kind == "artists") or self.allow_signed_out
+        if not use_public:
+            with self._state_lock:
+                self._sync_cookie_token_locked()
+                if self._login_state == "login_required":
+                    raise YtDataError("login_required")
 
         with self._api_lock:
-            client = self._select_read_client_locked()
-            if not self.allow_signed_out:
+            if use_public:
+                client = self._get_public_client_locked()
+            else:
+                client = self._get_auth_client_locked()
                 with self._state_lock:
                     need_check = (self._login_state == "unknown")
                 if need_check:
@@ -731,7 +812,7 @@ class YtDataService(object):
                 err = classify_exception(exc)
                 if err.code == "paused":
                     raise self._handle_rate_limit(err)
-                if (not self.allow_signed_out
+                if (not use_public
                         and err.code in ("login_required", "youtube_changed",
                                          "not_available")):
                     self._verify_account_locked(client)
@@ -739,6 +820,208 @@ class YtDataService(object):
                         raise YtDataError("not_available")
                 raise err
             return extract_search_results(raw, kind, cached_ids=cached_ids)
+
+    def get_artist(self, artist_id, refresh=False, cached_ids=None):
+        """Return artist id, name, up to 100 top tracks, and up to 100 albums.
+
+        Uses the signed-out client, checks YouTube pause first, and caches
+        for `ttl_seconds` (10 minutes). Makes up to 3 YouTube requests:
+        get_artist, then optionally get_playlist for full top songs and
+        get_artist_albums for all albums. Non-rate-limit failures on the
+        2nd or 3rd request fall back to get_artist's inline results.
+        Singles are left out because they come without a playlist id.
+        """
+        try:
+            cid = ids.parse_channel_id(artist_id)
+        except ids.ChannelIdError:
+            raise YtDataError("bad_request", "Invalid artist ID.")
+        if self._pause_check is not None:
+            until_wall = self._pause_check()
+            if until_wall is not None:
+                raise YtDataError("paused", format_paused_message(until_wall))
+
+        now = self._clock()
+        with self._state_lock:
+            cached_entry = self._artist_cache.get(cid)
+            if (not refresh and cached_entry is not None
+                    and (now - cached_entry[0]) < self.ttl_seconds):
+                return _with_artist_cached_flags(cached_entry[1], cached_ids)
+
+        with self._api_lock:
+            if self._pause_check is not None:
+                until_wall = self._pause_check()
+                if until_wall is not None:
+                    raise YtDataError(
+                        "paused", format_paused_message(until_wall))
+            client = self._get_public_client_locked()
+            try:
+                raw = client.get_artist(cid)
+            except Exception as exc:
+                err = classify_exception(exc, is_playlist=True)
+                if err.code == "paused":
+                    raise self._handle_rate_limit(err)
+                raise err
+
+            if not isinstance(raw, dict):
+                raise YtDataError("youtube_changed")
+
+            name = ids.clean_text(raw.get("name")) or cid
+            used_fallback = False
+
+            # Top songs (2nd request: one request via limit=1; fallback to inline 5)
+            songs_sec = raw.get("songs")
+            if not isinstance(songs_sec, dict):
+                songs_sec = {}
+            fallback_tracks = extract_artist_tracks(
+                songs_sec.get("results"), cached_ids=cached_ids)
+            tracks = fallback_tracks
+            songs_pid = songs_sec.get("browseId")
+            if isinstance(songs_pid, str) and ids.is_playlist_id(songs_pid):
+                try:
+                    raw_pl = client.get_playlist(
+                        songs_pid, limit=ARTIST_SONGS_REQUEST_LIMIT)
+                except Exception as exc:
+                    err = classify_exception(exc, is_playlist=True)
+                    if err.code == "paused":
+                        raise self._handle_rate_limit(err)
+                    raw_pl = None
+                if (isinstance(raw_pl, dict)
+                        and isinstance(raw_pl.get("tracks"), list)):
+                    full_tracks = extract_artist_tracks(
+                        raw_pl.get("tracks"), cached_ids=cached_ids)
+                    if full_tracks:
+                        tracks = full_tracks
+                    elif fallback_tracks:
+                        used_fallback = True
+                else:
+                    used_fallback = True
+
+            # Albums (3rd request: all albums; fallback to inline 10; singles omitted)
+            albums_sec = raw.get("albums")
+            if not isinstance(albums_sec, dict):
+                albums_sec = {}
+            fallback_albums = extract_artist_albums(
+                albums_sec.get("results"), artist_name=name)
+            albums = fallback_albums
+            albums_bid = albums_sec.get("browseId")
+            albums_params = albums_sec.get("params")
+            if (isinstance(albums_bid, str) and albums_bid.strip()
+                    and isinstance(albums_params, str)
+                    and albums_params.strip()):
+                try:
+                    raw_albums = client.get_artist_albums(
+                        albums_bid, albums_params, limit=ARTIST_ALBUMS_LIMIT)
+                except Exception as exc:
+                    err = classify_exception(exc)
+                    if err.code == "paused":
+                        raise self._handle_rate_limit(err)
+                    raw_albums = None
+                if isinstance(raw_albums, list):
+                    full_albums = extract_artist_albums(
+                        raw_albums, artist_name=name)
+                    if full_albums:
+                        albums = full_albums
+                    elif fallback_albums:
+                        used_fallback = True
+                else:
+                    used_fallback = True
+
+            artist_obj = {
+                "id": cid,
+                "name": name,
+                "tracks": tracks,
+                "albums": albums,
+            }
+            if not used_fallback:
+                with self._state_lock:
+                    self._artist_cache[cid] = (self._clock(), artist_obj)
+            return _with_artist_cached_flags(artist_obj, cached_ids)
+
+    def _consume_match_quota_locked(self):
+        """Enforce 150 match lookups/hour separately from music playback."""
+        now_mono = self._clock()
+        cutoff = now_mono - 3600.0
+        self._match_times = [t for t in self._match_times if t > cutoff]
+        if len(self._match_times) >= MATCH_MAX_PER_HOUR:
+            wait_s = max(1.0, (self._match_times[0] + 3600.0) - now_mono)
+            until_ts = time.time() + wait_s
+            try:
+                hhmm = time.strftime("%H:%M", time.localtime(until_ts))
+                msg = (
+                    "Too many playlist song lookups in the last hour; paused until %s."
+                    % hhmm
+                )
+            except (TypeError, ValueError, OSError):
+                msg = "Too many playlist song lookups in the last hour; try again later."
+            raise YtDataError("paused", msg)
+        self._match_times.append(now_mono)
+
+    def match_song(self, artist, title, cached_ids=None):
+        """Look up one song via signed-out YouTube Music search (limit=5).
+
+        Returns {'found': True, 'track': {...}} or {'found': False}.
+        Cached for 1 hour (cache hits do not count toward the 150/hour limit).
+        Reaching 150/hour stops only lookups; a real YouTube 429 triggers the
+        shared global pause.
+        """
+        if not isinstance(artist, str) or ids.has_control_chars(artist):
+            raise YtDataError("bad_request", "Invalid artist.")
+        if not isinstance(title, str) or ids.has_control_chars(title):
+            raise YtDataError("bad_request", "Invalid title.")
+        clean_artist = artist.strip()
+        clean_title = title.strip()
+        if not clean_artist or len(clean_artist) > MATCH_MAX_ARTIST_CHARS:
+            raise YtDataError("bad_request", "Invalid artist length.")
+        if not clean_title or len(clean_title) > MATCH_MAX_TITLE_CHARS:
+            raise YtDataError("bad_request", "Invalid title length.")
+
+        cache_key = songmatch.normalize_cache_key(clean_artist, clean_title)
+        now = self._clock()
+        with self._state_lock:
+            hit = self._match_cache.get(cache_key)
+            if hit is not None and (now - hit[0]) < MATCH_CACHE_TTL_SECONDS:
+                self._match_cache.move_to_end(cache_key)
+                return _match_result_with_cached(hit[1], cached_ids)
+
+        if self._pause_check is not None:
+            until_wall = self._pause_check()
+            if until_wall is not None:
+                raise YtDataError("paused", format_paused_message(until_wall))
+
+        with self._api_lock:
+            now = self._clock()
+            with self._state_lock:
+                hit = self._match_cache.get(cache_key)
+                if hit is not None and (now - hit[0]) < MATCH_CACHE_TTL_SECONDS:
+                    self._match_cache.move_to_end(cache_key)
+                    return _match_result_with_cached(hit[1], cached_ids)
+            if self._pause_check is not None:
+                until_wall = self._pause_check()
+                if until_wall is not None:
+                    raise YtDataError(
+                        "paused", format_paused_message(until_wall))
+
+            self._consume_match_quota_locked()
+            client = self._get_public_client_locked()
+            query = ("%s %s" % (clean_artist, clean_title))[:ids.MAX_SEARCH_LEN]
+            try:
+                raw = client.search(query, filter="songs", limit=5)
+            except Exception as exc:
+                err = classify_exception(exc)
+                if err.code == "paused":
+                    raise self._handle_rate_limit(err)
+                raise err
+
+            candidates = extract_search_results(
+                raw, "songs", cached_ids=cached_ids)
+            matched = songmatch.match_track(clean_artist, clean_title, candidates)
+            stored = dict(matched) if matched is not None else None
+            with self._state_lock:
+                self._match_cache[cache_key] = (self._clock(), stored)
+                self._match_cache.move_to_end(cache_key)
+                while len(self._match_cache) > MATCH_CACHE_MAX_ENTRIES:
+                    self._match_cache.popitem(last=False)
+            return _match_result_with_cached(stored, cached_ids)
 
     def _select_read_client_locked(self):
         if self.allow_signed_out:
@@ -759,3 +1042,27 @@ def _with_cached_flags(playlist, cached_ids):
         "title": playlist["title"],
         "tracks": tracks,
     }
+
+
+def _with_artist_cached_flags(artist, cached_ids):
+    """Return a shallow copy of artist with fresh `cached` booleans."""
+    tracks = []
+    cset = cached_ids or ()
+    for t in artist["tracks"]:
+        item = dict(t)
+        item["cached"] = item["id"] in cset
+        tracks.append(item)
+    return {
+        "id": artist["id"],
+        "name": artist["name"],
+        "tracks": tracks,
+        "albums": [dict(a) for a in artist["albums"]],
+    }
+
+
+def _match_result_with_cached(track, cached_ids):
+    if track is None:
+        return {"found": False}
+    item = dict(track)
+    item["cached"] = bool(cached_ids and item["id"] in cached_ids)
+    return {"found": True, "track": item}

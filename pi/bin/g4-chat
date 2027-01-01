@@ -1,0 +1,358 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Felix
+"""g4-chat: HTTP service for G4 Chat on PowerPC Macs (stdlib only).
+
+Listens on 127.0.0.1:8082 behind nginx (/api/chat/*).
+Serves XML property lists by default (and ?format=json for testing).
+Never logs chat text, query strings, or request bodies.
+"""
+
+import json
+import os
+import plistlib
+import signal
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+_LIB = os.path.normpath(os.path.join(HERE, "..", "lib"))
+if _LIB not in sys.path:
+    sys.path.insert(0, _LIB)
+
+import chat_config  # noqa: E402
+import chat_service  # noqa: E402
+import ids  # noqa: E402
+
+MAX_BODY_BYTES = 32768
+
+
+def serialize_chat(payload, fmt="plist"):
+    """Encode a chat API payload as Apple XML property list or JSON bytes."""
+    cleaned = ids.clean_plist_value(payload)
+    if fmt == "json":
+        body = json.dumps(cleaned, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        return body, "application/json; charset=utf-8"
+    body = plistlib.dumps(cleaned, fmt=plistlib.FMT_XML, sort_keys=True)
+    return body, "application/xml; charset=utf-8"
+
+
+def _log(msg):
+    print("g4-chat: %s" % msg, file=sys.stderr, flush=True)
+
+
+def make_handler_class(service, log_fn=None):
+    """Bind a ChatService instance to a BaseHTTPRequestHandler subclass."""
+    log = log_fn or _log
+
+    class ChatHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        server_version = "g4chat/1"
+        sys_version = ""
+
+        def log_message(self, fmt, *args):
+            # Never log query strings, headers, or chat text.
+            path_only = urlsplit(getattr(self, "path", "/")).path
+            log("%s %s" % (getattr(self, "command", "?"), path_only))
+
+        def _send_bytes(self, status, body, content_type, extra_headers=None):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def _send_api(self, status, payload, fmt="plist", extra_headers=None):
+            body, ctype = serialize_chat(payload, fmt=fmt)
+            self._send_bytes(status, body, ctype, extra_headers=extra_headers)
+
+        def _send_error(self, code, message, status=400, fmt="plist", extra_headers=None):
+            payload = {
+                "ok": False,
+                "error": {"code": code, "message": message},
+            }
+            self._send_api(status, payload, fmt=fmt, extra_headers=extra_headers)
+
+        def _parse_query(self):
+            parts = urlsplit(self.path)
+            qs = parse_qs(parts.query, keep_blank_values=True)
+            return parts.path, qs
+
+        def _q1(self, qs, key, default=""):
+            vals = qs.get(key)
+            return vals[0] if vals else default
+
+        def _api_format(self, qs):
+            fmt = self._q1(qs, "format", "plist").lower()
+            return fmt if fmt in ("plist", "json") else None
+
+        def _read_post_params(self, fmt):
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is None:
+                return None, ("bad_request", "Missing Content-Length header.", 411)
+            try:
+                length = int(raw_len)
+            except ValueError:
+                return None, ("bad_request", "Invalid Content-Length header.", 400)
+            if length < 0:
+                return None, ("bad_request", "Invalid Content-Length header.", 400)
+            if length > MAX_BODY_BYTES:
+                return None, (
+                    "too_large",
+                    "Request body too large (maximum %d bytes)." % MAX_BODY_BYTES,
+                    413,
+                )
+            raw = self.rfile.read(length) if length > 0 else b""
+            if len(raw) > MAX_BODY_BYTES:
+                return None, (
+                    "too_large",
+                    "Request body too large (maximum %d bytes)." % MAX_BODY_BYTES,
+                    413,
+                )
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                return None, ("bad_request", "Request body must be valid UTF-8.", 400)
+            if ctype == "application/json":
+                try:
+                    data = json.loads(text) if text else {}
+                except ValueError:
+                    return None, ("bad_request", "Invalid JSON body.", 400)
+                if not isinstance(data, dict):
+                    return None, ("bad_request", "JSON body must be an object.", 400)
+                return data, None
+            parsed = parse_qs(text, keep_blank_values=True)
+            return {k: (v[0] if v else "") for k, v in parsed.items()}, None
+
+        def _method_not_allowed(self, allowed, fmt="plist"):
+            self._send_error(
+                "bad_request", "Method not allowed.",
+                status=405, fmt=fmt, extra_headers={"Allow": ", ".join(allowed)},
+            )
+
+        def do_HEAD(self):
+            self.do_GET()
+
+        def do_OPTIONS(self):
+            path, qs = self._parse_query()
+            fmt = self._api_format(qs) or "plist"
+            if path in ("/api/chat/send", "/api/chat/stop", "/api/chat/reset",
+                        "/api/chat/minds/create", "/api/chat/minds/update",
+                        "/api/chat/minds/delete", "/internal/smoke"):
+                self._method_not_allowed(("POST",), fmt)
+            else:
+                self._method_not_allowed(("GET",), fmt)
+
+        def do_PUT(self):
+            self.do_OPTIONS()
+
+        def do_DELETE(self):
+            self.do_OPTIONS()
+
+        def do_GET(self):
+            path, qs = self._parse_query()
+            fmt = self._api_format(qs)
+            if fmt is None:
+                self._send_error("bad_request", "Invalid format parameter.", 400, "plist")
+                return
+
+            if path == "/api/chat/status":
+                self._send_api(200, service.status_payload(), fmt=fmt)
+                return
+
+            if path in ("/api/chat/buddies", "/api/chat/minds"):
+                self._send_api(200, service.buddies_payload(), fmt=fmt)
+                return
+
+            if path == "/api/chat/history":
+                buddy_id = self._q1(qs, "buddy", "")
+                res, err = service.history_payload(buddy_id)
+                if err is not None:
+                    self._send_error(err[0], err[1], err[2], fmt=fmt)
+                else:
+                    self._send_api(200, res, fmt=fmt)
+                return
+
+            if path == "/api/chat/wait":
+                since_str = self._q1(qs, "since", "0")
+                try:
+                    since_seq = int(since_str)
+                    if since_seq < 0:
+                        raise ValueError()
+                except ValueError:
+                    self._send_error("bad_request", "Invalid since parameter.", 400, fmt=fmt)
+                    return
+                res = service.wait_events(since_seq)
+                self._send_api(200, res, fmt=fmt)
+                return
+
+            if path in ("/api/chat/send", "/api/chat/stop", "/api/chat/reset",
+                        "/api/chat/minds/create", "/api/chat/minds/update",
+                        "/api/chat/minds/delete", "/internal/smoke"):
+                self._method_not_allowed(("POST",), fmt)
+                return
+
+            self._send_error("not_found", "Unknown endpoint.", 404, fmt=fmt)
+
+        def do_POST(self):
+            path, qs = self._parse_query()
+            fmt = self._api_format(qs)
+            if fmt is None:
+                self._send_error("bad_request", "Invalid format parameter.", 400, "plist")
+                return
+
+            if path in ("/api/chat/status", "/api/chat/buddies", "/api/chat/minds",
+                        "/api/chat/history", "/api/chat/wait"):
+                self._method_not_allowed(("GET",), fmt)
+                return
+
+            if path == "/internal/smoke":
+                res, err = service.run_smoke_check()
+                if err is not None:
+                    self._send_error(err[0], err[1], err[2], fmt=fmt)
+                else:
+                    self._send_api(200, res, fmt=fmt)
+                return
+
+            if path not in ("/api/chat/send", "/api/chat/stop", "/api/chat/reset",
+                            "/api/chat/minds/create", "/api/chat/minds/update",
+                            "/api/chat/minds/delete"):
+                self._send_error("not_found", "Unknown endpoint.", 404, fmt=fmt)
+                return
+
+            params, body_err = self._read_post_params(fmt)
+            if body_err is not None:
+                if body_err[2] in (411, 413):
+                    self.close_connection = True
+                    self._send_error(
+                        body_err[0], body_err[1], body_err[2],
+                        fmt=fmt, extra_headers={"Connection": "close"},
+                    )
+                else:
+                    self._send_error(body_err[0], body_err[1], body_err[2], fmt=fmt)
+                return
+
+            buddy_id = params.get("buddy", "")
+
+            if path == "/api/chat/send":
+                res, err = service.start_send(
+                    buddy_id,
+                    params.get("text", ""),
+                    raw_state=params.get("state", None),
+                )
+                if err is not None:
+                    self._send_error(err[0], err[1], err[2], fmt=fmt)
+                else:
+                    self._send_api(200, res, fmt=fmt)
+                return
+
+            if path == "/api/chat/stop":
+                res, err = service.stop_buddy(buddy_id)
+                if err is not None:
+                    self._send_error(err[0], err[1], err[2], fmt=fmt)
+                else:
+                    self._send_api(200, res, fmt=fmt)
+                return
+
+            if path == "/api/chat/reset":
+                res, err = service.reset_buddy(buddy_id)
+                if err is not None:
+                    self._send_error(err[0], err[1], err[2], fmt=fmt)
+                else:
+                    self._send_api(200, res, fmt=fmt)
+                return
+
+            if path == "/api/chat/minds/create":
+                res, err = service.create_mind(
+                    params.get("name", ""),
+                    params.get("status", ""),
+                    params.get("instructions", ""),
+                    params.get("marble", "blue2"),
+                    params.get("web_search", False),
+                    params.get("voice", ""),
+                    params.get("actions", False),
+                )
+                if err is not None:
+                    self._send_error(err[0], err[1], err[2], fmt=fmt)
+                else:
+                    self._send_api(200, res, fmt=fmt)
+                return
+
+            if path == "/api/chat/minds/update":
+                mid = params.get("id", "") or params.get("buddy", "")
+                res, err = service.update_mind(
+                    mid,
+                    params.get("name", ""),
+                    params.get("status", ""),
+                    params.get("instructions", ""),
+                    params.get("marble", "blue2"),
+                    params.get("web_search", False),
+                    params.get("voice", ""),
+                    params.get("actions", False),
+                )
+                if err is not None:
+                    self._send_error(err[0], err[1], err[2], fmt=fmt)
+                else:
+                    self._send_api(200, res, fmt=fmt)
+                return
+
+            if path == "/api/chat/minds/delete":
+                mid = params.get("id", "") or params.get("buddy", "")
+                res, err = service.delete_mind(mid)
+                if err is not None:
+                    self._send_error(err[0], err[1], err[2], fmt=fmt)
+                else:
+                    self._send_api(200, res, fmt=fmt)
+                return
+
+    return ChatHandler
+
+
+def create_server(service, bind_host=None, bind_port=None, log_fn=None):
+    host = bind_host if bind_host is not None else service.config.bind_host
+    port = bind_port if bind_port is not None else service.config.bind_port
+    handler_cls = make_handler_class(service, log_fn=log_fn)
+    server = ThreadingHTTPServer((host, int(port)), handler_cls)
+    server.daemon_threads = True
+    return server
+
+
+def main(argv=None):
+    try:
+        cfg = chat_config.load_chat_config()
+        buddies = chat_config.load_buddies(cfg.buddies_path)
+    except chat_config.ChatConfigError as exc:
+        _log("configuration error: %s" % exc)
+        return 1
+
+    service = chat_service.ChatService(cfg, buddies, log_fn=_log)
+    server = create_server(service, log_fn=_log)
+
+    def _shutdown(signum, frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+
+    _log("listening on %s:%d (model=%s, buddies=%d)"
+         % (cfg.bind_host, cfg.bind_port, cfg.model, len(buddies)))
+    try:
+        server.serve_forever()
+    except (KeyboardInterrupt, SystemExit):
+        pass
+    finally:
+        server.server_close()
+        service.close()
+        _log("stopped")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

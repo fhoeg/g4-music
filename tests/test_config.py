@@ -22,7 +22,9 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.min_free_mb, 700)
         self.assertEqual(cfg.prefetch, 2)
         self.assertEqual(cfg.max_fetches_per_hour, 40)
+        self.assertTrue(cfg.playlist_save)
         self.assertEqual(cfg.max_fetches_per_day, 200)
+        self.assertTrue(cfg.playlist_save)
         self.assertEqual(cfg.bind_host, "127.0.0.1")
         self.assertEqual(cfg.bind_port, 8081)
 
@@ -34,6 +36,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.cache_limit_mb, 1000)
         self.assertEqual(cfg.prefetch, 2)
         self.assertEqual(cfg.max_fetches_per_hour, 40)
+        self.assertTrue(cfg.playlist_save)
 
     def test_partial_config_overrides_only_given_keys(self):
         with tempfile.NamedTemporaryFile("w", delete=False) as f:
@@ -43,6 +46,7 @@ class ConfigTests(unittest.TestCase):
                 "signed_out = yes\n"
                 "cache_limit_mb = 500\n"
                 "prefetch = 1\n"
+                "playlist_save = no\n"
             )
             path = f.name
         try:
@@ -53,6 +57,7 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(cfg.cache_limit_bytes, 500 * 1024 * 1024)
             self.assertEqual(cfg.prefetch, 1)
             self.assertEqual(cfg.max_fetches_per_hour, 40)
+            self.assertFalse(cfg.playlist_save)
         finally:
             os.remove(path)
 
