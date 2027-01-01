@@ -942,8 +942,10 @@ int main(int argc, const char *argv[]) {
     {
         [ctrl handleSpaceKey];
         check([player state] == G4VideoStatePaused, "Space pauses playback");
+        /* A slow machine may still deliver a query queued before the pause. */
+        pumpRunLoop(0.12);
         removeFlagFile(cmdLogPath);
-        pumpRunLoop(0.22);
+        pumpRunLoop(0.16);
         [[ctrl volumeSlider] setDoubleValue:15.0];
         [ctrl volumeSliderChanged:[ctrl volumeSlider]];
         pumpRunLoop(0.06);

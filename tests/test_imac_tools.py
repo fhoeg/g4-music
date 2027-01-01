@@ -1272,6 +1272,21 @@ class TestG4BuildAndReturnPath(unittest.TestCase):
                     '</dict></plist>\n' % exec_name
                 )
 
+        # Imitation compiler: a Linux CI machine has no Objective-C compiler.
+        fake_ok_cc = os.path.join(fake_bin, "fake_ok_cc")
+        with open(fake_ok_cc, "w", encoding="utf-8") as fh:
+            fh.write(
+                "#!/bin/sh\n"
+                "out=a.out\n"
+                "while [ $# -gt 0 ]; do\n"
+                "  if [ \"$1\" = -o ]; then out=$2; shift; fi\n"
+                "  shift\n"
+                "done\n"
+                "printf '#!/bin/sh\\necho OK\\n' > \"$out\"\n"
+                "chmod 755 \"$out\"\n"
+            )
+        os.chmod(fake_ok_cc, 0o755)
+
         app_zip = os.path.join(drop_dir, "app.zip")
         _zip_dir(src_root, app_zip)
 
@@ -1280,7 +1295,7 @@ class TestG4BuildAndReturnPath(unittest.TestCase):
             "DROP_DIR": drop_dir,
             "APPS_DIR": apps_dir,
             "RELEASE_DIR": rel_dir,
-            "CC": "cc",
+            "CC": fake_ok_cc,
             "CFLAGS": "-O2",
             "FRAMEWORKS": "none",
             "NO_LAUNCH": "0",
