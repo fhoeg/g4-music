@@ -96,21 +96,8 @@ img {
 }
 
 .flower {
-  width: 64px;
-  height: 64px;
-  margin: 0 auto 12px;
-  border-radius: 50%;
-  background: repeating-conic-gradient(#ffb300 0 18deg, #ffd54a 18deg 36deg);
-  position: relative;
-  box-shadow: 0 4px 10px rgba(0, 0, 0, 0.24);
-}
-
-.flower::after {
-  content: "";
-  position: absolute;
-  inset: 17px;
-  border-radius: 50%;
-  background: radial-gradient(circle at 35% 30%, #a9743a, #4a2a08);
+  display: block;
+  margin: 0 auto 8px;
 }
 
 .hero h1 {
